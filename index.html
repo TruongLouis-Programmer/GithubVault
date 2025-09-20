@@ -1,0 +1,2850 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Github Media Vault</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/idb-keyval@6/dist/umd.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/heic2any/dist/heic2any.min.js"></script>
+  <style>
+    .modal-backdrop,
+    .animate-fade-in {
+      animation: fadeIn .2s ease-out;
+    }
+
+    @keyframes fadeIn {
+      from {
+        opacity: 0;
+        transform: scale(.98)
+      }
+
+      to {
+        opacity: 1;
+        transform: scale(1)
+      }
+    }
+  </style>
+</head>
+
+<body class="bg-slate-50">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const {useState, useEffect, useCallback, useRef, useMemo} = React;
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    // ===== Constants =====
+    const PASSWORD_VERIFIER_TEXT = "image-vault-verifier";
+    const MAIN_VAULT_MANIFEST_REPO_NAME = "media-vault-manifests";
+    const MANIFEST_FILENAME = "vault-manifest.json";
+    const FILE_SIZE_LIMIT_BYTES_GITHUB = 95 * 1024 * 1024; // 95 MB (under GitHub's 100MB hard limit)
+    const REPO_SIZE_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MB
+
+    // ===== Service Worker Registration for Video Streaming =====
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/vault-sw.js') // Bug: The path '/vault-sw.js' assumes the service worker is in the root directory. If the file is not there, this will fail.
+        .then(registration => {
+          console.log('Service Worker registered successfully:', registration);
+        })
+        .catch(error => {
+          console.error('Service Worker registration failed:', error);
+        });
+    } else {
+      console.warn('Service Worker not supported in this browser - video streaming may be limited');
+    }
+
+    // ===== Adaptive Memory Management (Google Photos style) =====
+    function getDeviceCapabilities() {
+      const deviceMemory = navigator.deviceMemory || 4; // Default to 4GB if not supported
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      const pixelRatio = window.devicePixelRatio || 1;
+      const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      const networkSpeed = connection ? (connection.effectiveType === '4g' ? 'fast' : connection.effectiveType === '3g' ? 'medium' : 'slow') : 'medium';
+      
+      return { deviceMemory, viewport, pixelRatio, networkSpeed };
+    }
+
+    function calculateOptimalLimits(isLoading = false) {
+      const { deviceMemory, viewport, pixelRatio, networkSpeed } = getDeviceCapabilities();
+      
+      // Calculate max loaded media based on available RAM (more conservative during loading)
+      let maxMedia;
+      if (isLoading) {
+        // More conservative limits during metadata loading to prevent crashes
+        if (deviceMemory >= 8) maxMedia = 15; // High-end devices (reduced from 25)
+        else if (deviceMemory >= 4) maxMedia = 10; // Mid-range devices (reduced from 15)
+        else if (deviceMemory >= 2) maxMedia = 6; // Lower-end devices (reduced from 10)
+        else maxMedia = 4; // Very low memory devices (reduced from 6)
+      } else {
+        if (deviceMemory >= 8) maxMedia = 25; // High-end devices
+        else if (deviceMemory >= 4) maxMedia = 15; // Mid-range devices  
+        else if (deviceMemory >= 2) maxMedia = 10; // Lower-end devices
+        else maxMedia = 6; // Very low memory devices
+      }
+      
+      // Adjust thumbnail size based on viewport and pixel ratio (Google Photos approach)
+      const baseSize = Math.min(viewport.width, viewport.height) * 0.3; // Bug: This calculation may result in very small thumbnails on devices with small screens
+      const thumbnailSize = Math.min(Math.max(baseSize * pixelRatio, 200), 400); // Between 200-400px
+      
+      // Calculate lookahead based on network speed and device memory (more conservative for faster loading)
+      let lookAhead;
+      if (isLoading) {
+        // Much more conservative during loading to show visible thumbnails faster
+        if (networkSpeed === 'fast' && deviceMemory >= 4) lookAhead = 5;
+        else if (networkSpeed === 'medium' && deviceMemory >= 2) lookAhead = 3;
+        else lookAhead = 2;
+      } else {
+        // Still conservative to prioritize visible thumbnails
+        if (networkSpeed === 'fast' && deviceMemory >= 4) lookAhead = 10;
+        else if (networkSpeed === 'medium' && deviceMemory >= 2) lookAhead = 6;
+        else lookAhead = 4;
+      }
+      
+      // Calculate max thumbnails (more conservative during loading)
+      const maxThumbnails = isLoading ? Math.max(maxMedia * 2, 25) : Math.max(maxMedia * 4, 50);
+      
+      return {
+        maxMedia,
+        thumbnailSize: Math.round(thumbnailSize),
+        lookAhead,
+        maxThumbnails,
+        deviceInfo: { deviceMemory, networkSpeed, viewport: `${viewport.width}x${viewport.height}` }
+      };
+    }
+
+    console.log('Initial Adaptive Memory Limits:', calculateOptimalLimits());
+
+    const randomBytes = (len) => crypto.getRandomValues(new Uint8Array(len));
+
+    // ===== NEW: Helper function to format video duration =====
+    function formatDuration(seconds) {
+      if (isNaN(seconds) || seconds < 0) return "0:00";
+      const h = Math.floor(seconds / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      const s = Math.floor(seconds % 60);
+      const pad = (num) => num.toString().padStart(2, '0');
+      if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+      return `${m}:${pad(s)}`;
+    }
+
+    // Cache derived keys to avoid repeated expensive PBKDF2 operations
+    const keyCache = new Map();
+    
+    // Derive AES-GCM key from password and salt with caching
+    async function deriveKey(password, salt) {
+      const saltKey = Array.from(salt).join(',');
+      if (keyCache.has(saltKey)) {
+        return keyCache.get(saltKey);
+      }
+      
+      const keyMaterial = await window.crypto.subtle.importKey(
+        "raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+      const derivedKey = await window.crypto.subtle.deriveKey(
+        {name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256"},
+        keyMaterial,
+        {name: "AES-GCM", length: 256},
+        false, ["encrypt", "decrypt"]);
+      
+      // Cache the key for reuse (limit cache size to prevent memory issues)
+      if (keyCache.size >= 100) {
+        const firstKey = keyCache.keys().next().value;
+        keyCache.delete(firstKey);
+      }
+      keyCache.set(saltKey, derivedKey);
+      
+      return derivedKey;
+    }
+
+    // Unicode-safe base64 encode for JSON strings
+    function base64EncodeUnicode(str) {return btoa(unescape(encodeURIComponent(str)));}
+    function base64DecodeUnicode(b64) {return decodeURIComponent(escape(atob(b64)));}
+
+    // Use encodeURI for paths but keep slashes; GitHub API expects slashes in path
+    function encodeGitHubPath(path) {
+      return encodeURIComponent(path).replace(/%2F/g, '/');
+    }
+
+    // Small wrapper for GitHub API calls (throws on non-OK)
+    async function githubApi(path, method = 'GET', body = null, token, accept = 'application/vnd.github+json') {
+      const res = await fetch(`https://api.github.com${path}`, {
+        method,
+        headers: {
+          Authorization: `token ${token}`,
+          Accept: accept,
+          ...(body ? {'Content-Type': 'application/json'} : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch (e) {
+        json = text;
+      }
+      if (!res.ok) throw new Error(JSON.stringify({status: res.status, text: text}));
+      return json;
+    }
+
+    async function githubRepoExists(owner, repo, token) {
+      try {await githubApi(`/repos/${owner}/${repo}`, 'GET', null, token); return true;}
+      catch (e) {try {const parsed = JSON.parse(e.message); if (parsed.status === 404) return false;} catch { } throw e;}
+    }
+
+    async function githubCreateRepo(repoName, token) {
+      return await githubApi(`/user/repos`, 'POST', {name: repoName, private: false, auto_init: false}, token);
+    }
+
+    async function githubGetRepoSizeBytes(owner, repo, token) {
+      const info = await githubApi(`/repos/${owner}/${repo}`, 'GET', null, token);
+      return (info.size || 0) * 1024; // API returns KB
+    }
+
+    async function githubGetFileSha(owner, repo, path, token) {
+      try {
+        const encoded = encodeGitHubPath(path);
+        const res = await githubApi(`/repos/${owner}/${repo}/contents/${encoded}`, 'GET', null, token);
+        return res.sha || null;
+      } catch (e) {
+        try {const parsed = JSON.parse(e.message); if (parsed.status === 404) return null;} catch { }
+        throw e;
+      }
+    }
+
+    async function githubPutFile(owner, repo, path, contentString, commitMessage, token) {
+      const contentBase64 = base64EncodeUnicode(contentString);
+      const existingSha = await githubGetFileSha(owner, repo, path, token);
+      const body = {message: commitMessage, content: contentBase64, branch: 'main'};
+      if (existingSha) body.sha = existingSha;
+      return await githubApi(
+        `/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`, 'PUT', body, token);
+    }
+
+    async function githubDeleteFile(owner, repo, path, sha, commitMessage, token) {
+      const body = {message: commitMessage, sha, branch: "main"};
+      return await githubApi(`/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`, 'DELETE', body, token);
+    }
+
+    async function githubListDirContents(owner, repo, path, token) {
+      try {return await githubApi(`/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`, 'GET', null, token);}
+      catch (e) {try {const parsed = JSON.parse(e.message); if (parsed.status === 404) return [];} catch { } throw e;}
+    }
+
+    async function ensureGitHubRepoAndManifest(owner, repoName, token) {
+      const exists = await githubRepoExists(owner, repoName, token);
+      if (!exists) {
+        await githubCreateRepo(repoName, token);
+        const empty = {users: [], files: []};
+        await githubPutFile(owner, repoName, MANIFEST_FILENAME, JSON.stringify(empty, null, 2), "Initialize vault manifest", token);
+      }
+      return repoName;
+    }
+
+    async function getGitHubManifest(owner, repoName, token) {
+      try {
+        const res = await githubApi(`/repos/${owner}/${repoName}/contents/${MANIFEST_FILENAME}`, 'GET', null, token);
+        const content = res.content ? atob(res.content.replace(/\s/g, '')) : null;
+        return content ? JSON.parse(content) : {users: [], files: []};
+      } catch (e) {
+        try {const parsed = JSON.parse(e.message); if (parsed.status === 404) return {users: [], files: []};} catch { }
+        throw e;
+      }
+    }
+
+    async function updateGitHubManifest(owner, repoName, manifestObject, token, commitMessage = "Update vault manifest") {
+      const manifestJson = JSON.stringify(manifestObject, null, 2);
+      return await githubPutFile(owner, repoName, MANIFEST_FILENAME, manifestJson, commitMessage, token);
+    }
+
+            async function getGitHubFileContent(owner, repoName, path, token) {
+      const url = `https://raw.githubusercontent.com/${owner}/${repoName}/main/${encodeGitHubPath(path)}`;
+      
+      console.log('DEBUG getGitHubFileContent: Attempting to fetch raw content from URL:', url);
+      
+      const fetchOptions = {
+        method: 'GET',
+        headers: {
+          // No Authorization header needed for raw.githubusercontent.com
+          // unless the repo is private and not using a public access token for raw content.
+        },
+        // IMPORTANT: Add cache control for critical manifest files to prevent stale data
+        cache: path === 'files-index.json' ? 'no-store' : 'default' // Force no-cache for files-index.json
+      };
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(url, fetchOptions);
+          
+          if (res.ok) {
+            console.log(`DEBUG getGitHubFileContent: Successfully fetched ${path} on attempt ${attempt}.`);
+            const content = await res.text();
+            // Log part of the content to verify it's the correct, latest version
+            console.log(`DEBUG getGitHubFileContent: Content for ${path} (first 200 chars):`, content.substring(0, Math.min(content.length, 200))); 
+            return content;
+          }
+          
+          console.error(`DEBUG getGitHubFileContent FAILED: ${path} returned status ${res.status} ${res.statusText} on attempt ${attempt}. URL: ${url}`);
+          
+          if (res.status === 404) {
+            throw new Error(`File content not found for ${path}`); 
+          }
+          
+          if (attempt < 3) {
+            console.warn(`Attempt ${attempt} failed for ${path}, retrying in ${attempt * 1000}ms...`);
+            await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+            continue;
+          }
+          
+          throw new Error(`File content fetch failed for ${path}: HTTP ${res.status}`);
+        } catch (error) {
+          console.error(`DEBUG getGitHubFileContent: Caught error for ${path} on attempt ${attempt}:`, error.message);
+          if (attempt === 3 || error.message.includes('not found')) {
+            throw error;
+          }
+          
+          console.warn(`Network error on attempt ${attempt} for ${path}:`, error.message, `Retrying in ${attempt * 1000}ms...`);
+          await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+        }
+      }
+    }
+
+    // ===== The App Component =====
+    function MediaVault() {
+      const [stage, setStage] = useState("login");
+      const [username, setUsername] = useState("");
+      const [password, setPassword] = useState("");
+
+      const [ghUser, setGhUser] = useState("");
+      const [ghToken, setGhToken] = useState("");
+      const [ghRemember, setGhRemember] = useState(false);
+
+      const [manifest, setManifest] = useState({users: []});
+      const [isLoading, setIsLoading] = useState(true);
+      const [loadingMessage, setLoadingMessage] = useState("");
+      const [error, setError] = useState("");
+
+      const [gallery, setGallery] = useState([]);
+      const [search, setSearch] = useState("");
+      const [sortOrder, setSortOrder] = useState("date-desc");
+      const fileInputRef = useRef(null);
+      const galleryContainerRef = useRef(null);
+
+      const [fullscreenMedia, setFullscreenMedia] = useState(null);
+      const [infoModalMedia, setInfoModalMedia] = useState(null);
+      const [editingDesc, setEditingDesc] = useState("");
+
+      // --- UPDATED ---
+      const [userFolders, setUserFolders] = useState(["others"]); // Changed default to "others"
+      const [currentFolder, setCurrentFolder] = useState("others"); // Changed default to "others"
+      const [newFolderName, setNewFolderName] = useState("");
+      const [folderSearch, setFolderSearch] = useState(""); // State for folder search term
+      // --- END UPDATED ---
+      const [editingFolder, setEditingFolder] = useState("others"); // For info modal, changed default
+      const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+      const [deleteAccountConfirmation, setDeleteAccountConfirmation] = useState("");
+
+      const [loadedUrls, setLoadedUrls] = useState(new Map()); // For full media
+      const [loadedThumbnailUrls, setLoadedThumbnailUrls] = useState(new Map()); // For thumbnails
+      const [loadedMediumUrls, setLoadedMediumUrls] = useState(new Map()); // For medium-quality images (progressive loading)
+      const [visibleKeys, setVisibleKeys] = useState(new Set()); // For items actually visible in viewport
+      
+      // Progress tracking state for media loading
+      const [loadingProgress, setLoadingProgress] = useState(new Map()); // Map of mediaId -> {progress: 0-100, stage: string}
+      const [inFlightRequests, setInFlightRequests] = new useState(new Set()); // Track in-flight requests to prevent duplicates
+      
+      // Adaptive memory management state (start with loading limits for safety)
+      const [adaptiveLimits, setAdaptiveLimits] = useState(() => calculateOptimalLimits(true));
+
+
+      useEffect(() => {
+        (async () => {
+          setIsLoading(true);
+          try {
+            const savedGh = await idbKeyval.get('ghCredentials');
+            if (savedGh) {setGhUser(savedGh.user || ""); setGhToken(savedGh.token || ""); setGhRemember(true);}
+          } catch (e) {console.error("Failed to load GitHub credentials from IndexedDB", e); setError("Failed to load saved GitHub credentials.");}
+          finally {setIsLoading(false);}
+        })();
+      }, []);
+
+      const loadMainVaultManifest = useCallback(async (ghUser, ghToken) => {
+        if (!ghUser || !ghToken) return {users: []};
+        try {
+          const manifestContent = await getGitHubManifest(ghUser, MAIN_VAULT_MANIFEST_REPO_NAME, ghToken);
+          return manifestContent || {users: []};
+        } catch (err) {console.error("loadMainVaultManifest err", err); setError("Could not load vault manifest from GitHub. Check GitHub credentials."); throw err;}
+      }, []);
+
+      const saveMainVaultManifest = useCallback(async (ghUser, ghToken, newManifest) => {
+        try {await ensureGitHubRepoAndManifest(ghUser, MAIN_VAULT_MANIFEST_REPO_NAME, ghToken); await updateGitHubManifest(ghUser, MAIN_VAULT_MANIFEST_REPO_NAME, newManifest, ghToken); setManifest(newManifest);}
+        catch (err) {console.error("Failed to save main vault manifest to GitHub:", err); setError("Critical error: Could not save vault manifest to GitHub.");}
+      }, []);
+
+      // Adaptive memory management - handle viewport changes and memory pressure
+      useEffect(() => {
+        let timeoutId;
+        
+        const handleResize = () => {
+          // Debounce resize events to avoid excessive recalculations
+          clearTimeout(timeoutId);
+          timeoutId = setTimeout(() => {
+            const newLimits = calculateOptimalLimits(isLoading); // Use loading state to determine limits
+            const limitsChanged = JSON.stringify(adaptiveLimits) !== JSON.stringify(newLimits);
+            
+            if (limitsChanged) {
+              console.log('Updating adaptive limits:', { old: adaptiveLimits, new: newLimits });
+              
+              // Check if new limits are more restrictive (fix: compare BEFORE updating state)
+              const mediaReduction = newLimits.maxMedia < adaptiveLimits.maxMedia;
+              const thumbnailReduction = newLimits.maxThumbnails < adaptiveLimits.maxThumbnails;
+              
+              setAdaptiveLimits(newLimits);
+              
+              if (mediaReduction || thumbnailReduction) {
+                console.log('Viewport change triggered memory cleanup');
+                // Force cleanup by triggering state updates
+                setLoadedUrls(prev => new Map(prev));
+                setLoadedThumbnailUrls(prev => new Map(prev));
+              }
+            }
+          }, 250); // Debounce by 250ms
+        };
+
+        // Listen for viewport changes (device rotation, window resize)
+        window.addEventListener('resize', handleResize);
+        window.addEventListener('orientationchange', handleResize);
+        
+        // Cleanup
+        return () => {
+          clearTimeout(timeoutId);
+          window.removeEventListener('resize', handleResize);
+          window.removeEventListener('orientationchange', handleResize);
+        };
+      }, [adaptiveLimits, isLoading]); // Add adaptiveLimits and isLoading as dependencies
+
+      async function handleLogin(e) {
+        e.preventDefault();
+        if (!ghUser || !ghToken) {setError("GitHub username and Personal Access Token required."); return;}
+        if (!username || !password) {setError("Local username and password required."); return;}
+        setError(""); setIsLoading(true); setLoadingMessage("Verifying GitHub and loading manifest...");
+
+        try {
+          if (ghRemember) {await idbKeyval.set('ghCredentials', {user: ghUser, token: ghToken});}
+          else {try {await idbKeyval.del('ghCredentials');} catch { } }
+
+          await ensureGitHubRepoAndManifest(ghUser, MAIN_VAULT_MANIFEST_REPO_NAME, ghToken);
+          const loadedManifest = await loadMainVaultManifest(ghUser, ghToken);
+          setManifest(loadedManifest);
+
+          const userExists = loadedManifest.users.find(u => u.username === username);
+
+          if (userExists) {
+            const salt = new Uint8Array(userExists.salt);
+            const key = await deriveKey(password, salt);
+            const iv = new Uint8Array(userExists.verifierIv);
+            const verifier = new Uint8Array(userExists.passwordVerifier);
+            const decryptedVerifier = await window.crypto.subtle.decrypt({name: "AES-GCM", iv}, key, verifier);
+            if (dec.decode(decryptedVerifier) !== PASSWORD_VERIFIER_TEXT) throw new Error("Invalid password.");
+          } else {
+            const salt = randomBytes(16);
+            const key = await deriveKey(password, salt);
+            const iv = randomBytes(12);
+            const encryptedVerifier = await window.crypto.subtle.encrypt({name: "AES-GCM", iv}, key, enc.encode(PASSWORD_VERIFIER_TEXT));
+            const initialDataRepoName = `${username.replace(/[^a-zA-Z0-9_-]/g, '')}_data_0`;
+            await ensureGitHubRepoAndManifest(ghUser, initialDataRepoName, ghToken);
+
+            const newUser = {
+              username,
+              salt: Array.from(salt),
+              verifierIv: Array.from(iv),
+              passwordVerifier: Array.from(new Uint8Array(encryptedVerifier)),
+              dataRepos: [initialDataRepoName],
+              activeDataRepo: initialDataRepoName
+            };
+            const newManifest = {...loadedManifest, users: [...loadedManifest.users, newUser]};
+            await saveMainVaultManifest(ghUser, ghToken, newManifest);
+          }
+          setStage("vault");
+        } catch (err) {console.error("login error", err); setError(`Login failed: ${err.message || 'Check GitHub credentials and local password.'}`);}
+        finally {setIsLoading(false); setLoadingMessage("");}
+      }
+
+      function handleLogout() {
+        setStage("login"); setUsername(""); setPassword(""); setGallery([]); setError("");
+        loadedUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+        loadedThumbnailUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+        loadedMediumUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+        setLoadedUrls(new Map());
+        setLoadedThumbnailUrls(new Map());
+        setLoadedMediumUrls(new Map());
+        setVisibleKeys(new Set());
+        setUserFolders(["others"]); // Reset user-created folders on logout
+        setCurrentFolder("others"); // Reset current folder on logout
+        setNewFolderName(""); // Reset new folder name
+        setFolderSearch(""); // Reset folder search
+        setLoadingProgress(new Map()); // Reset loading progress
+      }
+      
+      // Progress bar component
+      const ProgressBar = ({mediaId, className = ""}) => {
+        const progress = loadingProgress.get(mediaId);
+        
+        if (!progress || progress.progress === 100) return null;
+        
+        return (
+          <div className={`bg-white rounded-lg shadow-md p-3 ${className}`}>
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-sm font-medium text-gray-700">{progress.stage}</span>
+              <span className="text-sm text-gray-500">{progress.progress}%</span>
+            </div>
+            <div className="w-full bg-gray-200 rounded-full h-2">
+              <div 
+                className="bg-blue-600 h-2 rounded-full transition-all duration-300 ease-out" 
+                style={{width: `${progress.progress}%`}}
+              />
+            </div>
+          </div>
+        );
+      };
+
+      const decryptMedia = useCallback(async (mediaObj) => {
+        // Validate required fields exist
+        if (!mediaObj) {
+          throw new Error("Media object is null or undefined");
+        }
+
+        // Check if we need to load data from separate file (memory-optimized format)
+        let dataToDecrypt = mediaObj.data;
+        let ivToUse = mediaObj.iv;
+        let saltToUse = mediaObj.salt;
+
+        // If using new chunk file format, load the data
+        if (!dataToDecrypt && mediaObj.chunkFilePath) {
+          try {
+            const chunkContent = await getGitHubFileContent(ghUser, mediaObj.gitHubRepo, mediaObj.chunkFilePath, ghToken);
+            const chunkData = JSON.parse(chunkContent);
+            dataToDecrypt = chunkData.data;
+            ivToUse = chunkData.iv;
+            saltToUse = chunkData.salt;
+          } catch (err) {
+            throw new Error(`Failed to load chunk data from ${mediaObj.chunkFilePath}: ${err.message}`);
+          }
+        }
+
+        // Validate the data we have
+        if (!dataToDecrypt || !Array.isArray(dataToDecrypt)) {
+          throw new Error(`Invalid or missing data array for ${mediaObj.filename || 'unknown file'}`);
+        }
+        if (ivToUse === undefined || ivToUse === null || !Array.isArray(ivToUse)) { // Bug: Added null/undefined check for ivToUse, but this may still throw an error if ivToUse is not an array.
+          throw new Error(`Invalid or missing IV array for ${mediaObj.filename || 'unknown file'}`);
+        }
+        if (saltToUse === undefined || saltToUse === null || !Array.isArray(saltToUse)) { // Added null/undefined check for saltToUse
+          throw new Error(`Invalid or missing salt array for ${mediaObj.filename || 'unknown file'}`);
+        }
+
+        // Validate data sizes
+        if (dataToDecrypt.length < 16) {
+          throw new Error(`Encrypted data too small (${dataToDecrypt.length} bytes) for ${mediaObj.filename || 'unknown file'}. AES-GCM requires at least 16 bytes.`);
+        }
+        if (ivToUse.length !== 12) {
+          throw new Error(`Invalid IV length (${ivToUse.length}) for ${mediaObj.filename || 'unknown file'}. AES-GCM requires exactly 12 bytes.`);
+        }
+        if (saltToUse.length < 8) {
+          throw new Error(`Salt too small (${saltToUse.length} bytes) for ${mediaObj.filename || 'unknown file'}. Requires at least 8 bytes.`);
+        }
+
+        try {
+          const key = await deriveKey(password, new Uint8Array(saltToUse));
+          const decrypted = await window.crypto.subtle.decrypt(
+            {name: "AES-GCM", iv: new Uint8Array(ivToUse)}, 
+            key, 
+            new Uint8Array(dataToDecrypt)
+          );
+          return decrypted; // Return ArrayBuffer
+        } catch (cryptoError) {
+          console.error("Decryption failed for:", mediaObj.filename || 'unknown file', "Error:", cryptoError);
+          throw new Error(`Decryption failed for ${mediaObj.filename || 'unknown file'}: ${cryptoError.message}`);
+        }
+      }, [password, ghUser, ghToken]);
+
+      const decryptThumbnail = useCallback(async (mediaObj) => {
+        if (!mediaObj) {
+          console.error("decryptThumbnail: Media object is null or undefined");
+          return 'error:no-object';
+        }
+
+        // MEMORY-OPTIMIZED: Load thumbnail from separate file if using new structure
+        if (mediaObj.previews && mediaObj.previews.thumbnail) {
+          try {
+            const { filePath, iv, salt } = mediaObj.previews.thumbnail;
+            
+            // Validate the thumbnail structure
+            if (!filePath || !iv || !salt) {
+              console.error("decryptThumbnail: Invalid thumbnail preview structure for:", mediaObj.filename);
+              return 'error:invalid-structure';
+            }
+            if (!Array.isArray(iv) || iv.length !== 12) {
+              console.error("decryptThumbnail: Invalid IV in thumbnail preview for:", mediaObj.filename);
+              return 'error:invalid-iv';
+            }
+            if (!Array.isArray(salt) || salt.length < 8) {
+              console.error("decryptThumbnail: Invalid salt in thumbnail preview for:", mediaObj.filename);
+              return 'error:invalid-salt';
+            }
+
+            const thumbnailContent = await getGitHubFileContent(ghUser, mediaObj.gitHubRepo, filePath, ghToken);
+            const thumbnailData = JSON.parse(thumbnailContent);
+            
+            // Validate thumbnail data
+            if (!thumbnailData.data || !Array.isArray(thumbnailData.data) || thumbnailData.data.length < 16) {
+              console.error("decryptThumbnail: Invalid or too small thumbnail data for:", mediaObj.filename, "Length:", thumbnailData.data ? thumbnailData.data.length : 0);
+              return 'error:data-too-small';
+            }
+            
+            const key = await deriveKey(password, new Uint8Array(salt));
+            const decrypted = await window.crypto.subtle.decrypt({name: "AES-GCM", iv: new Uint8Array(iv)}, key, new Uint8Array(thumbnailData.data));
+            const blob = new Blob([decrypted], {type: "image/jpeg"});
+            return URL.createObjectURL(blob);
+          } catch (err) {
+            console.error("decryptThumbnail from separate file failed for:", mediaObj.filename, "Error:", err);
+            return 'error:decrypt-failed';
+          }
+        }
+        
+        // Fallback: Legacy format with inline thumbnail data
+        if (!mediaObj.thumbnailData || !mediaObj.thumbnailIv || !mediaObj.thumbnailSalt) {
+          console.warn("decryptThumbnail: Missing thumbnail data, IV, or salt for:", mediaObj.filename);
+          return 'error:missing-data';
+        }
+        
+        // Validate legacy thumbnail data
+        if (!Array.isArray(mediaObj.thumbnailData) || mediaObj.thumbnailData.length < 16) {
+          console.error("decryptThumbnail: Legacy thumbnail data too small for:", mediaObj.filename, "Length:", mediaObj.thumbnailData ? mediaObj.thumbnailData.length : 0);
+          return 'error:legacy-data-too-small';
+        }
+        if (!Array.isArray(mediaObj.thumbnailIv) || mediaObj.thumbnailIv.length !== 12) {
+          console.error("decryptThumbnail: Invalid legacy thumbnail IV for:", mediaObj.filename);
+          return 'error:legacy-invalid-iv';
+        }
+        if (!Array.isArray(mediaObj.thumbnailSalt) || mediaObj.thumbnailSalt.length < 8) {
+          console.error("decryptThumbnail: Invalid legacy thumbnail salt for:", mediaObj.filename);
+          return 'error:legacy-invalid-salt';
+        }
+        
+        try {
+          const key = await deriveKey(password, new Uint8Array(mediaObj.thumbnailSalt));
+          const decrypted = await window.crypto.subtle.decrypt({name: "AES-GCM", iv: new Uint8Array(mediaObj.thumbnailIv)}, key, new Uint8Array(mediaObj.thumbnailData));
+          const blob = new Blob([decrypted], {type: "image/jpeg"});
+          return URL.createObjectURL(blob);
+        } catch (err) {
+          console.error("decryptThumbnail failed for:", mediaObj.filename, "Error:", err);
+          return 'error:legacy-decrypt-failed';
+        }
+      }, [password, ghUser, ghToken]);
+
+      const decryptMediumImage = useCallback(async (mediaObj) => {
+        if (!mediaObj) {
+          console.error("decryptMediumImage: Media object is null or undefined");
+          return null;
+        }
+
+        // MEMORY-OPTIMIZED: Load medium image from separate file if using new structure
+        if (mediaObj.previews && mediaObj.previews.medium) {
+          try {
+            const { filePath, iv, salt } = mediaObj.previews.medium;
+            
+            // Validate the medium image structure
+            if (!filePath || !iv || !salt) {
+              console.error("decryptMediumImage: Invalid medium preview structure for:", mediaObj.filename);
+              return null;
+            }
+            if (!Array.isArray(iv) || iv.length !== 12) {
+              console.error("decryptMediumImage: Invalid IV in medium preview for:", mediaObj.filename);
+              return null;
+            }
+            if (!Array.isArray(salt) || salt.length < 8) {
+              console.error("decryptMediumImage: Invalid salt in medium preview for:", mediaObj.filename);
+              return null;
+            }
+
+            const mediumContent = await getGitHubFileContent(ghUser, mediaObj.gitHubRepo, filePath, ghToken);
+            const mediumData = JSON.parse(mediumContent);
+            
+            // Validate medium data
+            if (!mediumData.data || !Array.isArray(mediumData.data) || mediumData.data.length < 16) {
+              console.error("decryptMediumImage: Invalid or too small medium data for:", mediaObj.filename);
+              return null;
+            }
+            
+            const key = await deriveKey(password, new Uint8Array(salt));
+            const decrypted = await window.crypto.subtle.decrypt({name: "AES-GCM", iv: new Uint8Array(iv)}, key, new Uint8Array(mediumData.data));
+            const blob = new Blob([decrypted], {type: "image/jpeg"});
+            return URL.createObjectURL(blob);
+          } catch (err) {
+            console.error("decryptMediumImage from separate file failed for:", mediaObj.filename, "Error:", err);
+            return null;
+          }
+        }
+        
+        // Fallback: Legacy format with inline medium data
+        if (!mediaObj.mediumData || !mediaObj.mediumIv || !mediaObj.mediumSalt) {
+          console.warn("decryptMediumImage: Missing medium data, IV, or salt for:", mediaObj.filename);
+          return null;
+        }
+        
+        // Validate legacy medium data
+        if (!Array.isArray(mediaObj.mediumData) || mediaObj.mediumData.length < 16) {
+          console.error("decryptMediumImage: Legacy medium data too small for:", mediaObj.filename);
+          return null;
+        }
+        if (!Array.isArray(mediaObj.mediumIv) || mediaObj.mediumIv.length !== 12) {
+          console.error("decryptMediumImage: Invalid legacy medium IV for:", mediaObj.filename);
+          return null;
+        }
+        if (!Array.isArray(mediaObj.mediumSalt) || mediaObj.mediumSalt.length < 8) {
+          console.error("decryptMediumImage: Invalid legacy medium salt for:", mediaObj.filename);
+          return null;
+        }
+        
+        try {
+          const key = await deriveKey(password, new Uint8Array(mediaObj.mediumSalt));
+          const decrypted = await window.crypto.subtle.decrypt({name: "AES-GCM", iv: new Uint8Array(mediaObj.mediumIv)}, key, new Uint8Array(mediaObj.mediumData));
+          const blob = new Blob([decrypted], {type: "image/jpeg"});
+          return URL.createObjectURL(blob);
+        } catch (err) {
+          console.error("decryptMediumImage failed for:", mediaObj.filename, "Error:", err);
+          return null;
+        }
+      }, [password, ghUser, ghToken]);
+
+      const decryptAndCombineMedia = useCallback(async (mediaItem, onProgress) => {
+        const mediaId = mediaItem.uniqueId || mediaItem.filename;
+        
+        // DEBUG: Log media item structure to understand chunking issue
+        console.log('DEBUG decryptAndCombineMedia - mediaItem:', {
+          filename: mediaItem.filename,
+          uniqueId: mediaItem.uniqueId,
+          isChunked: mediaItem.isChunked,
+          hasChunks: !!mediaItem.chunks,
+          chunksLength: mediaItem.chunks ? mediaItem.chunks.length : 0,
+          type: mediaItem.type,
+          // Only show first few chunks for brevity
+          chunks: mediaItem.chunks ? mediaItem.chunks.slice(0, 3).map(c => ({
+            chunkIndex: c.chunkIndex,
+            gitHubRepo: c.gitHubRepo,
+            chunkFilePath: c.chunkFilePath,
+            type: c.type
+          })) : null
+        });
+        
+        try {
+          if (!mediaItem.chunks || mediaItem.chunks.length === 0) {
+            // Simple case - single file
+            onProgress?.(mediaId, 0, 'Decrypting...');
+            const decryptedBuffer = await decryptMedia(mediaItem);
+            onProgress?.(mediaId, 50, 'Creating blob...');
+            const blob = new Blob([decryptedBuffer], {type: mediaItem.type || 'application/octet-stream'});
+            if (blob.size === 0 && decryptedBuffer.byteLength > 0) {
+              console.warn(`decryptAndCombineMedia: Blob for ${mediaItem.filename} is empty, but decrypted buffer was not. Check type or data integrity.`, mediaItem);
+              onProgress?.(mediaId, 100, 'Failed');
+              return null;
+            }
+            onProgress?.(mediaId, 100, 'Complete');
+            console.log('DEBUG decryptAndCombineMedia - Single file processed. Blob size:', blob.size);
+            return URL.createObjectURL(blob);
+          }
+          
+          // For chunked files, we need to fetch and decrypt each chunk individually
+          // since chunks may be stored across different repositories
+          const sortedChunks = [...mediaItem.chunks].sort((a, b) => a.chunkIndex - b.chunkIndex);
+          const decryptedBuffers = [];
+          const totalChunks = sortedChunks.length;
+
+          console.log('DEBUG decryptAndCombineMedia - Starting chunk decryption loop for', mediaItem.filename, 'Total chunks:', totalChunks);
+          
+          for (let i = 0; i < sortedChunks.length; i++) {
+            const chunk = sortedChunks[i];
+            const chunkProgress = Math.floor((i / totalChunks) * 90); // Reserve 10% for final blob creation
+            onProgress?.(mediaId, chunkProgress, `Loading chunk ${i + 1} of ${totalChunks}...`);
+            
+            console.log('DEBUG decryptAndCombineMedia - Processing chunk:', i + 1, 'of', totalChunks, 'chunk info:', {
+                chunkIndex: chunk.chunkIndex,
+                gitHubRepo: chunk.gitHubRepo,
+                chunkFilePath: chunk.chunkFilePath,
+                hasDataBeforeFetch: !!chunk.data // Should be false initially for new structure
+            });
+
+            try {
+              // MEMORY-OPTIMIZED: Load chunk from separate file if using new structure
+              // The `chunk` object initially only has references, not the data/iv/salt itself.
+              // So, this block *should* execute for every chunk.
+              if (!chunk.data && chunk.chunkFilePath) {
+                const chunkContent = await getGitHubFileContent(ghUser, chunk.gitHubRepo, chunk.chunkFilePath, ghToken);
+                const chunkData = JSON.parse(chunkContent);
+                
+                // Validate chunk data structure
+                if (!chunkData.data || !Array.isArray(chunkData.data) || chunkData.data.length < 16) {
+                  throw new Error(`Invalid chunk data from file ${chunk.chunkFilePath}: data is missing or too small (${chunkData.data ? chunkData.data.length : 0} bytes)`);
+                }
+                if (!chunkData.iv || !Array.isArray(chunkData.iv) || chunkData.iv.length !== 12) {
+                  throw new Error(`Invalid chunk IV from file ${chunk.chunkFilePath}: must be exactly 12 bytes`);
+                }
+                if (!chunkData.salt || !Array.isArray(chunkData.salt) || chunkData.salt.length < 8) {
+                  throw new Error(`Invalid chunk salt from file ${chunk.chunkFilePath}: must be at least 8 bytes`);
+                }
+                
+                // Assign data/iv/salt to the chunk object *temporarily for decryption*
+                chunk.data = chunkData.data; 
+                chunk.iv = chunkData.iv;
+                chunk.salt = chunkData.salt;
+                console.log('DEBUG decryptAndCombineMedia - Chunk content fetched. Chunk data length:', chunk.data.length);
+              }
+              // Fallback: Legacy format with chunk data inline or gitHubPath - this path is less likely with new uploads
+              else if (!chunk.data && chunk.gitHubRepo && chunk.gitHubPath) {
+                 // This `gitHubPath` fallback might be problematic if it points to a non-existent metadata file from migration.
+                 // The primary path should always be `chunkFilePath` for actual chunk data.
+                 console.warn(`DEBUG decryptAndCombineMedia - Falling back to legacy gitHubPath for chunk ${chunk.chunkIndex}.`);
+                 const chunkContent = await getGitHubFileContent(ghUser, chunk.gitHubRepo, chunk.gitHubPath, ghToken);
+                 const chunkData = JSON.parse(chunkContent);
+                 if (!chunkData.data || !Array.isArray(chunkData.data) || chunkData.data.length < 16) {
+                   throw new Error(`Invalid legacy chunk data from ${chunk.gitHubPath}: data is missing or too small (${chunkData.data ? chunkData.data.length : 0} bytes)`);
+                 }
+                 if (!chunkData.iv || !Array.isArray(chunkData.iv) || chunkData.iv.length !== 12) {
+                   throw new Error(`Invalid legacy chunk IV from ${chunk.gitHubPath}: must be exactly 12 bytes`);
+                 }
+                 if (!chunkData.salt || !Array.isArray(chunkData.salt) || chunkData.salt.length < 8) {
+                   throw new Error(`Invalid legacy chunk salt from ${chunk.gitHubPath}: must be at least 8 bytes`);
+                 }
+                 chunk.data = chunkData.data;
+                 chunk.iv = chunkData.iv;
+                 chunk.salt = chunkData.salt;
+                 console.log('DEBUG decryptAndCombineMedia - Legacy chunk content fetched. Chunk data length:', chunk.data.length);
+              } else if (!chunk.data) {
+                 throw new Error(`No data or chunkFilePath found for chunk ${chunk.chunkIndex}`);
+              }
+              
+              const decryptProgress = Math.floor((i / totalChunks) * 90) + Math.floor(90 / totalChunks / 2); // Mid-chunk progress
+              onProgress?.(mediaId, decryptProgress, `Decrypting chunk ${i + 1} of ${totalChunks}...`);
+              
+              const decryptedChunkBuffer = await decryptMedia(chunk);
+              decryptedBuffers.push(decryptedChunkBuffer);
+              console.log('DEBUG decryptAndCombineMedia - Decrypted chunk:', i + 1, 'buffer size:', decryptedChunkBuffer.byteLength);
+              
+              // Brief pause to prevent UI blocking and allow memory cleanup
+              if (i > 0 && i % 5 === 0) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+              }
+              
+            } catch (chunkError) {
+              console.error(`Failed to decrypt chunk ${chunk.chunkIndex} for ${mediaItem.filename}:`, chunkError);
+              onProgress?.(mediaId, 100, 'Failed');
+              throw new Error(`Failed to decrypt chunk ${chunk.chunkIndex}: ${chunkError.message}`);
+            }
+          }
+          
+          console.log('DEBUG decryptAndCombineMedia - All chunks processed. Total decrypted buffers:', decryptedBuffers.length);
+
+          // Ensure proper MIME type for videos - critical for browser playback controls
+          let videoType = mediaItem.type;
+          
+          // For chunked videos, check the first chunk's type as well
+          if (mediaItem.chunks && mediaItem.chunks.length > 0) {
+            const firstChunk = mediaItem.chunks[0];
+            if (firstChunk.type && firstChunk.type.startsWith('video/')) {
+              videoType = firstChunk.type;
+            }
+          }
+          
+          if (!videoType || videoType === 'application/octet-stream' || !videoType.startsWith('video/')) {
+            // Enhanced video type detection from filename
+            const filename = mediaItem.filename || mediaItem.originalFilename || '';
+            const lowerFilename = filename.toLowerCase().trim();
+            
+            // More comprehensive video format support
+            if (lowerFilename.endsWith('.mp4') || lowerFilename.endsWith('.m4v')) {
+              videoType = 'video/mp4';
+            } else if (lowerFilename.endsWith('.mov') || lowerFilename.endsWith('.qt')) {
+              videoType = 'video/quicktime';
+            } else if (lowerFilename.endsWith('.avi')) {
+              videoType = 'video/x-msvideo';
+            } else if (lowerFilename.endsWith('.mkv')) {
+              videoType = 'video/x-matroska';
+            } else if (lowerFilename.endsWith('.webm')) {
+              videoType = 'video/webm';
+            } else if (lowerFilename.endsWith('.ogg') || lowerFilename.endsWith('.ogv')) {
+              videoType = 'video/ogg';
+            } else if (lowerFilename.endsWith('.3gp')) {
+              videoType = 'video/3gpp';
+            } else if (lowerFilename.endsWith('.flv')) {
+              videoType = 'video/x-flv';
+            } else if (lowerFilename.endsWith('.wmv')) {
+              videoType = 'video/x-ms-wmv';
+            } else if (lowerFilename.endsWith('.asf')) {
+              videoType = 'video/x-ms-asf';
+            } else if (lowerFilename.endsWith('.mts') || lowerFilename.endsWith('.m2ts')) {
+              videoType = 'video/mp2t';
+            } else {
+              // Safe default for unknown video files - MP4 has the best browser compatibility
+              console.warn(`Unknown video format for ${filename}, using MP4 default`);
+              videoType = 'video/mp4';
+            }
+          }
+          
+          onProgress?.(mediaId, 95, 'Creating video blob...');
+          const combinedBlob = new Blob(decryptedBuffers, {type: videoType});
+          console.log(`DEBUG decryptAndCombineMedia - Created combined video blob: ${mediaItem.filename}, size: ${combinedBlob.size}, type: ${videoType}, chunks: ${decryptedBuffers.length}, originalType: ${mediaItem.type}`);
+          
+          if (combinedBlob.size === 0 && decryptedBuffers.some(b => b.byteLength > 0)) {
+            console.warn(`decryptAndCombineMedia: Combined Blob for chunked ${mediaItem.filename} is empty, but some decrypted buffers were not. Check type or data integrity.`, mediaItem);
+            onProgress?.(mediaId, 100, 'Failed');
+            return null;
+          }
+          
+          onProgress?.(mediaId, 100, 'Complete');
+          return URL.createObjectURL(combinedBlob);
+        } catch (err) {
+          console.error("decryptAndCombineMedia failed for:", (mediaItem ? mediaItem.filename : 'unknown'), "Error:", err);
+          onProgress?.(mediaId, 100, 'Failed');
+          return null;
+        }
+      }, [password, decryptMedia, ghUser, ghToken]);
+
+      // Clean up old URLs using proper React state management and LRU policy
+      const cleanupOldUrls = useCallback(() => {
+        // Clean up full media URLs (respect visible items)
+        if (loadedUrls.size > adaptiveLimits.maxMedia) {
+          setLoadedUrls(prevUrls => {
+            const entries = Array.from(prevUrls.entries());
+            // Filter out visible/playing media to avoid breaking playback
+            const evictableEntries = entries.filter(([key]) => !visibleKeys.has(key));
+            
+            if (evictableEntries.length > 0) {
+              const excessCount = prevUrls.size - adaptiveLimits.maxMedia;
+              const toRemove = evictableEntries.slice(0, Math.min(excessCount, evictableEntries.length));
+              
+              // Revoke URLs for items being removed
+              toRemove.forEach(([key, url]) => {
+                URL.revokeObjectURL(url);
+              });
+              
+              // Create new Map without removed entries
+              const newUrls = new Map(prevUrls);
+              toRemove.forEach(([key]) => {
+                newUrls.delete(key);
+              });
+              
+              return newUrls;
+            }
+            return prevUrls;
+          });
+        }
+        
+        // Clean up thumbnail URLs using adaptive limits (allow more thumbnails since they're smaller)
+        const maxThumbnails = adaptiveLimits.maxThumbnails;
+        if (loadedThumbnailUrls.size > maxThumbnails) {
+          setLoadedThumbnailUrls(prevThumbnails => {
+            const entries = Array.from(prevThumbnails.entries());
+            const excessCount = prevThumbnails.size - maxThumbnails;
+            const toRemove = entries.slice(0, excessCount);
+            
+            // Revoke URLs for thumbnails being removed
+            toRemove.forEach(([key, url]) => {
+              URL.revokeObjectURL(url);
+            });
+            
+            // Create new Map without removed entries
+            const newThumbnails = new Map(prevThumbnails);
+            toRemove.forEach(([key]) => {
+              newThumbnails.delete(key);
+            });
+            
+            return newThumbnails;
+          });
+        }
+
+        // Clean up medium-quality image URLs (between thumbnails and full media in priority)
+        const maxMediumImages = Math.max(adaptiveLimits.maxMedia * 2, 30); // More medium than full, less than thumbnails
+        if (loadedMediumUrls.size > maxMediumImages) {
+          setLoadedMediumUrls(prevMedium => {
+            const entries = Array.from(prevMedium.entries());
+            const evictableEntries = entries.filter(([key]) => !visibleKeys.has(key));
+            
+            if (evictableEntries.length > 0) {
+              const excessCount = prevMedium.size - maxMediumImages;
+              const toRemove = evictableEntries.slice(0, Math.min(excessCount, evictableEntries.length));
+              
+              // Revoke URLs for medium images being removed
+              toRemove.forEach(([key, url]) => {
+                URL.revokeObjectURL(url);
+              });
+              
+              // Create new Map without removed entries
+              const newMedium = new Map(prevMedium);
+              toRemove.forEach(([key]) => {
+                newMedium.delete(key);
+              });
+              
+              return newMedium;
+            }
+            return prevMedium;
+          });
+        }
+      }, [loadedUrls.size, loadedThumbnailUrls.size, loadedMediumUrls.size, visibleKeys, adaptiveLimits]);
+
+      // Memoized list of all unique folder names (from gallery items + user-created empty folders)
+      const allAvailableFolders = useMemo(() => {
+        const unique = new Set(["others"]); // Changed default to "others"
+        gallery.forEach(item => {
+          if (item.folder) unique.add(item.folder);
+        });
+        userFolders.forEach(f => unique.add(f)); // Add user-created folders
+        return Array.from(unique).sort((a, b) => {
+          if (a === "others") return -1; // Keep "others" at the top
+          if (b === "others") return 1;
+          return a.localeCompare(b);
+        });
+      }, [gallery, userFolders]);
+
+      // Filtered options for the SELECT dropdown, based on folderSearch
+      const filteredFolderOptions = useMemo(() => {
+        if (!folderSearch.trim()) return allAvailableFolders;
+        const lowerCaseSearch = folderSearch.toLowerCase();
+        return allAvailableFolders.filter(f => f.toLowerCase().includes(lowerCaseSearch));
+      }, [allAvailableFolders, folderSearch]);
+
+      // Effect to reset currentFolder if it's no longer in filtered options, or auto-select if only one match
+      useEffect(() => {
+        if (filteredFolderOptions.length === 1 && filteredFolderOptions[0] !== currentFolder) {
+          // If search results in only one folder, auto-select it
+          setCurrentFolder(filteredFolderOptions[0]);
+        } else if (currentFolder && !filteredFolderOptions.includes(currentFolder)) {
+          setCurrentFolder("others"); // Default to "others" if selected folder is filtered out
+        }
+      }, [filteredFolderOptions, currentFolder]);
+
+      // Automatically cleanup old URLs when we exceed memory limits
+      useEffect(() => {
+        cleanupOldUrls();
+      }, [loadedUrls.size, loadedThumbnailUrls.size, cleanupOldUrls]);
+
+      // Metadata caching and loading logic
+            // Metadata caching and loading logic
+      useEffect(() => {
+        if (stage !== 'vault' || !manifest || !ghUser || !ghToken) return;
+
+        const userAccount = manifest.users.find(u => u.username === username);
+        if (!userAccount) {
+          if (gallery.length > 0) setGallery([]);
+          setIsLoading(false);
+          setLoadingMessage("");
+          return;
+        }
+
+        let isMounted = true;
+
+        const loadAndCacheGallery = async () => {
+          setIsLoading(true);
+          setError("");
+          setLoadingMessage("Loading media metadata...");
+          setAdaptiveLimits(calculateOptimalLimits(true));
+
+          // Memory optimization utilities
+          const checkMemoryPressure = () => {
+            const m = navigator.memory || { usedJSHeapSize: 0, jsHeapSizeLimit: 0 };
+            return (m.jsHeapSizeLimit && m.usedJSHeapSize / m.jsHeapSizeLimit > 0.8);
+          };
+          const emergencyCleanup = () => {
+            setLoadedUrls(prev => { 
+              prev.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); }); 
+              return new Map(); 
+            });
+            setLoadedThumbnailUrls(prev => { 
+              prev.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); }); 
+              return new Map(); 
+            });
+            setLoadedMediumUrls(prev => { 
+              prev.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); }); 
+              return new Map(); 
+            });
+          };
+
+          try {
+            // Attempt to load from cache first
+            const cacheKey = `vaultGallery_${username}_${ghUser}`;
+            try {
+              const cached = await idbKeyval.get(cacheKey);
+              if (isMounted && cached) {
+                // Check if cached data has chunk grouping issues (internal cache integrity check, not a migration)
+                const problematicChunkedItems = cached.filter(item => 
+                  item.totalChunks > 1 && (!item.chunks || item.chunks.length <= 1)
+                );
+                
+                if (problematicChunkedItems.length > 0) {
+                  console.warn('Found cached items with chunk grouping issues. Clearing cache to force refresh from GitHub.');
+                  await idbKeyval.del(cacheKey);
+                  setLoadingMessage("Cache integrity check failed. Clearing cache, refreshing from GitHub...");
+                } else {
+                  setGallery(cached);
+                  setLoadingMessage("Loaded cached metadata. Fetching latest from GitHub...");
+                }
+              }
+            } catch (e) {
+              console.warn("Cache load failed, refreshing from GitHub:", e);
+              // Fall through to load from GitHub
+            }
+
+            let allMediaFiles = [];
+            let loadedRepoCount = 0;
+
+            // Loop through each data repository for the user
+            for (const repoName of userAccount.dataRepos) {
+              if (!isMounted) return; // Exit if component unmounted
+
+              // Check memory pressure before processing each repository
+              if (checkMemoryPressure()) {
+                console.warn(`High memory usage detected before processing repo ${repoName}, triggering cleanup`);
+                emergencyCleanup();
+                await new Promise(resolve => setTimeout(resolve, 200)); // Allow memory recovery
+              }
+              
+              setLoadingMessage(`Loading metadata from GitHub: checking repo ${++loadedRepoCount}/${userAccount.dataRepos.length} (${repoName})...`);
+              
+              try {
+                // *** This is the ONLY place metadata is loaded from GitHub now. ***
+                // It strictly tries to load 'files-index.json'.
+                const filesIndexContent = await getGitHubFileContent(ghUser, repoName, 'files-index.json', ghToken);
+                const filesIndex = JSON.parse(filesIndexContent);
+                
+                if (filesIndex.files && Array.isArray(filesIndex.files)) {
+                  filesIndex.files.forEach(mediaData => {
+                    allMediaFiles.push({
+                      ...mediaData,
+                      gitHubRepo: repoName,
+                      uniqueId: mediaData.uniqueId || `${repoName}/${mediaData.id || mediaData.filename}` // Ensure uniqueId is preserved
+                    });
+                  });
+                  setLoadingMessage(`Loaded ${filesIndex.files.length} media items from ${repoName}.`);
+                } else {
+                    console.warn(`files-index.json in ${repoName} exists but is empty or malformed. Treating repo as having no media.`);
+                }
+              } catch (indexError) {
+                // If getGitHubFileContent throws (e.g., 404 for missing file) or JSON.parse fails,
+                // log a warning and treat this repository as if it contains no media.
+                // NO MIGRATION ATTEMPT IS MADE HERE.
+                console.warn(`files-index.json not found or could not be parsed for repo ${repoName}. Error: ${indexError.message}. Treating repo as having no media.`);
+              }
+            }
+            
+            // Process and group the media files (this logic remains robust for grouping)
+            const groupedMedia = new Map();
+            const finalGallery = [];
+
+            allMediaFiles.forEach(media => {
+              let mediaId = null;
+              let chunkIndex = null;
+              
+              if (media.chunkFilePath) {
+                const chunkMatch = media.chunkFilePath.match(/^chunks\/([^/]+)\/(\d+)\.json$/);
+                if (chunkMatch) {
+                  mediaId = chunkMatch[1];
+                  chunkIndex = parseInt(chunkMatch[2], 10);
+                  media.chunkIndex = chunkIndex; 
+                }
+              } else if (media.id && media.totalChunks > 1) { 
+                 mediaId = media.id;
+              } else if (media.totalChunks === 1 && media.id) { 
+                mediaId = media.id;
+              } else if (media.originalFilename) { 
+                mediaId = `legacy_${media.originalFilename}`; // Fallback for really old entries
+              }
+              
+              if (mediaId) {
+                if (!groupedMedia.has(mediaId)) {
+                  groupedMedia.set(mediaId, []);
+                }
+                groupedMedia.get(mediaId).push(media);
+              } else {
+                if (media.id) {
+                    finalGallery.push({
+                        ...media,
+                        filename: media.originalFilename || media.filename,
+                        uniqueId: media.uniqueId || media.id
+                    });
+                } else {
+                    console.warn("Skipping media item due to missing ID or chunk info:", media);
+                }
+              }
+            });
+
+            console.log('DEBUG groupedMedia map after processing:', Array.from(groupedMedia.entries()).map(([mediaId, chunks]) => ({
+              mediaId: mediaId,
+              chunkCount: chunks.length,
+              chunkIndices: chunks.map(c => c.chunkIndex).sort((a, b) => a - b),
+              originalFilenames: [...new Set(chunks.map(c => c.originalFilename || c.filename))]
+            })));
+
+            groupedMedia.forEach((chunks, mediaId) => {
+              chunks.sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
+              const firstChunk = chunks[0];
+              const originalFilename = firstChunk.originalFilename || firstChunk.filename;
+              
+              const chunkIndices = chunks.map(c => c.chunkIndex || 0);
+              const maxIndex = Math.max(...chunkIndices);
+              const actualTotalChunks = maxIndex + 1;
+              
+              const expectedIndices = Array.from({length: actualTotalChunks}, (_, i) => i);
+              const missingIndices = expectedIndices.filter(i => !chunkIndices.includes(i));
+              
+              if (missingIndices.length > 0) {
+                console.warn(`WARNING: Missing chunk indices for ${originalFilename} (mediaId: ${mediaId}):`, missingIndices);
+              }
+              
+              finalGallery.push({
+                ...firstChunk, 
+                filename: originalFilename, 
+                isChunked: true,
+                chunks: chunks, // The entire list of individual chunk metadata objects
+                totalChunks: actualTotalChunks, 
+                uniqueId: mediaId 
+              });
+            });
+
+            // Update state and cache
+            if (isMounted) {
+              setGallery(finalGallery);
+              try {
+                await idbKeyval.set(cacheKey, finalGallery);
+                // Also update user folders based on loaded gallery
+                const uniqueUserFolders = new Set(["others"]);
+                finalGallery.forEach(item => {
+                  if (item.folder) uniqueUserFolders.add(item.folder);
+                });
+                setUserFolders(Array.from(uniqueUserFolders).sort());
+              } catch (e) {
+                console.error("Failed to save gallery to cache or update user folders:", e);
+              }
+            }
+          } catch (err) {
+            console.error("Error fetching media metadata from GitHub:", err);
+            if (isMounted) setError(`Failed to load all media metadata from GitHub: ${err.message || 'Unknown error'}. Displaying cached data if available.`);
+          } finally {
+            if (isMounted) {
+              setAdaptiveLimits(calculateOptimalLimits(false));
+              setIsLoading(false);
+              setLoadingMessage("");
+            }
+          }
+        };
+
+        loadAndCacheGallery();
+
+        return () => {isMounted = false;};
+      }, [stage, manifest, username, ghUser, ghToken]);
+
+
+      useEffect(() => {
+        if (stage !== 'vault') return;
+        const checkVisibleMedia = () => {
+          const newVisibleKeys = new Set();
+          const container = galleryContainerRef.current;
+          if (!container) return;
+          const mediaElements = container.querySelectorAll('.media-placeholder');
+          mediaElements.forEach(el => {
+            const rect = el.getBoundingClientRect();
+            const isVisible = (rect.top < window.innerHeight && rect.bottom >= 0 && rect.left < window.innerWidth && rect.right >= 0);
+            if (isVisible) {newVisibleKeys.add(el.dataset.key);}
+          });
+          if (newVisibleKeys.size !== visibleKeys.size || ![...newVisibleKeys].every(key => visibleKeys.has(key))) {
+            setVisibleKeys(newVisibleKeys);
+          }
+        };
+        checkVisibleMedia();
+        const intervalId = setInterval(checkVisibleMedia, 500);
+        return () => clearInterval(intervalId);
+      }, [stage, gallery, visibleKeys]);
+
+      useEffect(() => {
+        if (stage !== 'vault' || !gallery.length) return;
+
+        const keysToUnload = new Set();
+        loadedUrls.forEach((url, key) => {if (!visibleKeys.has(key)) {keysToUnload.add(key);} });
+        loadedMediumUrls.forEach((url, key) => {if (!visibleKeys.has(key) && loadedUrls.get(key) === undefined) {keysToUnload.add(key);} }); // Unload medium images if not visible AND full media not loaded
+        loadedThumbnailUrls.forEach((url, key) => {if (!visibleKeys.has(key) && loadedUrls.get(key) === undefined && loadedMediumUrls.get(key) === undefined) {keysToUnload.add(key);} }); // Unload thumbnails if not visible AND no higher quality loaded
+
+        if (keysToUnload.size > 0) {
+          setLoadedUrls(currentUrls => {
+            const newUrls = new Map(currentUrls);
+            keysToUnload.forEach(key => {if (newUrls.has(key)) {URL.revokeObjectURL(newUrls.get(key)); newUrls.delete(key);} });
+            return newUrls;
+          });
+          setLoadedMediumUrls(currentUrls => {
+            const newUrls = new Map(currentUrls);
+            keysToUnload.forEach(key => {if (newUrls.has(key)) {URL.revokeObjectURL(newUrls.get(key)); newUrls.delete(key);} });
+            return newUrls;
+          });
+          setLoadedThumbnailUrls(currentUrls => {
+            const newUrls = new Map(currentUrls);
+            keysToUnload.forEach(key => {if (newUrls.has(key)) {URL.revokeObjectURL(newUrls.get(key)); newUrls.delete(key);} });
+            return newUrls;
+          });
+        }
+
+        const keysToPreload = new Set(visibleKeys);
+        // Add "look-ahead" keys for thumbnails
+        const sortedKeys = sortedAndFilteredGallery.map(g => g.uniqueId); // Use sortedAndFilteredGallery here
+        const visibleIndices = [...visibleKeys].map(key => sortedKeys.indexOf(key)).filter(idx => idx !== -1);
+        const maxVisibleIndex = visibleIndices.length > 0 ? Math.max(...visibleIndices) : -1;
+
+        for (let i = 1; i <= adaptiveLimits.lookAhead; i++) {
+          const nextIndex = maxVisibleIndex + i;
+          if (nextIndex < sortedKeys.length) {
+            keysToPreload.add(sortedKeys[nextIndex]);
+          }
+        }
+
+        (async () => {
+          const newLoadedThumbnails = new Map();
+          const newLoadedMedium = new Map();
+          const newLoadedUrls = new Map();
+
+          // Process thumbnails in small batches to show results progressively
+          const keysToProcess = Array.from(keysToPreload).filter(key => !loadedThumbnailUrls.has(key));
+          const batchSize = 3; // Process 3 at a time for faster perceived loading
+          
+          for (let i = 0; i < keysToProcess.length; i += batchSize) {
+            const batch = keysToProcess.slice(i, i + batchSize);
+            
+            // Process batch in parallel
+            const batchPromises = batch.map(async (key) => {
+              const mediaToLoad = gallery.find(g => g.uniqueId === key);
+              if (mediaToLoad && (mediaToLoad.thumbnailData || (mediaToLoad.previews && mediaToLoad.previews.thumbnail))) {
+                try {
+                  const thumbUrl = await decryptThumbnail(mediaToLoad);
+                  return { key, thumbUrl: thumbUrl || 'error:corrupted' };
+                } catch (error) {
+                  console.warn(`Thumbnail decryption failed for ${key}:`, error);
+                  return { key, thumbUrl: 'error:decrypt-failed' };
+                }
+              }
+              return null;
+            });
+            
+            const batchResults = await Promise.allSettled(batchPromises);
+            const validResults = batchResults
+              .filter(result => result.status === 'fulfilled' && result.value)
+              .map(result => result.value);
+            
+            // Update thumbnails immediately after each batch
+            if (validResults.length > 0) {
+              const batchThumbnails = new Map();
+              validResults.forEach(({ key, thumbUrl }) => {
+                batchThumbnails.set(key, thumbUrl);
+              });
+              
+              setLoadedThumbnailUrls(prevUrls => new Map([...prevUrls, ...batchThumbnails]));
+              
+              // Small delay between batches to prevent UI blocking
+              if (i + batchSize < keysToProcess.length) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+              }
+            }
+          }
+
+          // NO PRELOADING - Only thumbnails load automatically to prioritize RAM efficiency
+          // Medium and full resolution will only load on-demand when user clicks
+
+          // Update state with newly loaded thumbnails only
+          if (newLoadedThumbnails.size > 0) {
+            setLoadedThumbnailUrls(prevUrls => new Map([...prevUrls, ...newLoadedThumbnails]));
+          }
+        })();
+
+      }, [visibleKeys, gallery, decryptThumbnail, loadedThumbnailUrls, sortedAndFilteredGallery, adaptiveLimits]);
+
+      // Helper function to parse GitHub API errors
+      function parseGitHubError(err) {
+        let errorMessage = err.message || 'Unknown error';
+        let statusCode = null;
+        
+        try {
+          // Try to parse JSON error from githubApi (format: {status, text})
+          const parsedError = JSON.parse(errorMessage);
+          if (parsedError.status && parsedError.text) {
+            statusCode = parsedError.status;
+            errorMessage = parsedError.text;
+          }
+        } catch (parseError) {
+          // If not JSON, use original error message
+        }
+        
+        return { statusCode, errorMessage };
+      }
+
+      async function splitFile(file, chunkSizeMB) {
+        const chunkSize = chunkSizeMB * 1024 * 1024;
+        const chunks = [];
+        const fileBuffer = await file.arrayBuffer();
+        let chunkIndex = 0;
+        const totalChunks = Math.ceil(fileBuffer.byteLength / chunkSize);
+        for (let start = 0; start < fileBuffer.byteLength; start += chunkSize) {
+          const chunk = fileBuffer.slice(start, start + chunkSize);
+          const chunkFileName = `${file.name}.part_${chunkIndex + 1}_of_${totalChunks}`;
+          chunks.push(new File([chunk], chunkFileName, {type: file.type}));
+          chunkIndex++;
+        }
+        return chunks;
+      }
+
+                  const processAndAddFiles = async (files) => {
+        if (!files || files.length === 0 || !manifest || !ghUser || !ghToken) return;
+        setIsLoading(true);
+        setError("");
+
+        const userAccount = manifest.users.find((u) => u.username === username);
+        if (!userAccount) {
+          setError("Could not find user account in manifest.");
+          setIsLoading(false);
+          return;
+        }
+
+        try {
+          let userCopy = JSON.parse(JSON.stringify(userAccount));
+          let mainManifestNeedsUpdate = false;
+          let currentActiveRepoName = userCopy.activeDataRepo;
+          await ensureGitHubRepoAndManifest(ghUser, currentActiveRepoName, ghToken);
+
+          let currentRepoSize = await githubGetRepoSizeBytes(ghUser, currentActiveRepoName, ghToken);
+
+          const uploadedMediaMetadataForGallery = []; 
+          const allIndividualChunkMetadataToUpdateIndex = [];
+          let filesProcessedInBatch = false;
+
+          for (let i = 0; i < files.length; i++) {
+            let originalInputFile = files[i];
+            let fileToProcess = originalInputFile;
+
+            // HEIC/HEIF Conversion
+            if (fileToProcess.type === "image/heic" || fileToProcess.type === "image/heif") {
+              setLoadingMessage(`Converting HEIC/HEIF file '${fileToProcess.name}' to JPG...`);
+              try {
+                const jpegBlob = await heic2any({blob: fileToProcess, toType: "image/jpeg", quality: 0.9});
+                fileToProcess = new File([jpegBlob], fileToProcess.name.replace(/\.(heic|heif)$/i, '.jpg'), {type: "image/jpeg", lastModified: fileToProcess.lastModified});
+              } catch (e) {
+                console.error("HEIC/HEIF conversion failed:", e);
+                setError(`Failed to convert '${originalInputFile.name}' from HEIC/HEIF to JPG.`);
+                setIsLoading(false);
+                return; 
+              }
+            }
+
+            // Precompute metadata (dimensions, duration, thumbnail, medium image)
+            let width = 0, height = 0, duration = 0;
+            let encryptedThumbnail = null, thumbnailIv = null, thumbnailSalt = null;
+            let encryptedMedium = null, mediumIv = null, mediumSalt = null;
+
+            setLoadingMessage(`Processing '${fileToProcess.name}' for metadata, thumbnail, and medium-quality image...`);
+            if (fileToProcess.type.startsWith('image/')) {
+              const img = new Image();
+              img.src = URL.createObjectURL(fileToProcess);
+              await new Promise(resolve => img.onload = resolve);
+              width = img.width;
+              height = img.height;
+
+              // Generate thumbnail
+              const canvas = document.createElement('canvas');
+              const ctx = canvas.getContext('2d');
+              let thumbWidth = img.width;
+              let thumbHeight = img.height;
+              if (thumbWidth > thumbHeight) {
+                if (thumbWidth > adaptiveLimits.thumbnailSize) {thumbHeight *= adaptiveLimits.thumbnailSize / thumbWidth; thumbWidth = adaptiveLimits.thumbnailSize;}
+              } else {
+                if (thumbHeight > adaptiveLimits.thumbnailSize) {thumbWidth *= adaptiveLimits.thumbnailSize / thumbHeight; thumbHeight = adaptiveLimits.thumbnailSize;}
+              }
+              canvas.width = thumbWidth;
+              canvas.height = thumbHeight;
+              ctx.drawImage(img, 0, 0, thumbWidth, thumbHeight);
+              const thumbnailBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.7));
+              URL.revokeObjectURL(img.src);
+
+              const thumbArrayBuffer = await thumbnailBlob.arrayBuffer();
+              thumbnailSalt = randomBytes(16);
+              thumbnailIv = randomBytes(12);
+              const thumbnailKey = await deriveKey(password, thumbnailSalt);
+              encryptedThumbnail = await window.crypto.subtle.encrypt({name: "AES-GCM", iv: thumbnailIv}, thumbnailKey, thumbArrayBuffer);
+
+              // Generate medium-quality image (progressive loading optimization)
+              const mediumCanvas = document.createElement('canvas');
+              const mediumCtx = mediumCanvas.getContext('2d');
+              const maxMediumSize = Math.min(window.innerWidth, window.innerHeight) * 0.8; // 80% of viewport
+              let mediumWidth = img.width;
+              let mediumHeight = img.height;
+              
+              if (mediumWidth > mediumHeight) {
+                if (mediumWidth > maxMediumSize) {mediumHeight *= maxMediumSize / mediumWidth; mediumWidth = maxMediumSize;}
+              } else {
+                if (mediumHeight > maxMediumSize) {mediumWidth *= maxMediumSize / mediumHeight; mediumHeight = maxMediumSize;}
+              }
+              
+              // Only generate medium if it's meaningfully different from thumbnail
+              if (mediumWidth > adaptiveLimits.thumbnailSize * 1.5) {
+                mediumCanvas.width = mediumWidth;
+                mediumCanvas.height = mediumHeight;
+                mediumCtx.drawImage(img, 0, 0, mediumWidth, mediumHeight);
+                const mediumBlob = await new Promise(resolve => mediumCanvas.toBlob(resolve, 'image/jpeg', 0.8));
+                
+                if (mediumBlob) {
+                  const mediumArrayBuffer = await mediumBlob.arrayBuffer();
+                  mediumSalt = randomBytes(16);
+                  mediumIv = randomBytes(12);
+                  const mediumKey = await deriveKey(password, mediumSalt);
+                  encryptedMedium = await window.crypto.subtle.encrypt({name: "AES-GCM", iv: mediumIv}, mediumKey, mediumArrayBuffer);
+                }
+              }
+
+            } else if (fileToProcess.type.startsWith('video/')) {
+              setLoadingMessage(`Processing '${fileToProcess.name}' for metadata and thumbnail...`);
+
+              const videoEl = document.createElement('video');
+              videoEl.preload = 'metadata';
+              videoEl.muted = true;
+              videoEl.playsInline = true;
+
+              const objectUrl = URL.createObjectURL(fileToProcess);
+              videoEl.src = objectUrl;
+
+              const cleanupVideo = () => {
+                try {videoEl.pause();} catch { }
+                try {videoEl.removeAttribute('src'); videoEl.src = '';} catch { }
+                try {videoEl.remove();} catch { }
+                try {URL.revokeObjectURL(objectUrl);} catch { }
+              };
+
+              const waitForMetadata = () => new Promise((resolve) => {
+                const onReady = () => {cleanupListeners(); resolve(true);};
+                const onError = () => {cleanupListeners(); resolve(false);};
+                const cleanupListeners = () => {
+                  videoEl.removeEventListener('loadedmetadata', onReady);
+                  videoEl.removeEventListener('error', onError);
+                };
+                videoEl.addEventListener('loadedmetadata', onReady, {once: true});
+                videoEl.addEventListener('error', onError, {once: true});
+              });
+
+              try {
+                const ok = await waitForMetadata();
+                width = videoEl.videoWidth || 0;
+                height = videoEl.videoHeight || 0;
+                duration = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+
+                if (ok && width > 0 && height > 0) {
+                  // seek to 1s or middle of video if shorter  
+                  const seekTime = Math.min(1, Math.max(0.1, (duration || 2) / 2));
+                  
+                  // Better seeking with timeout and error handling
+                  await new Promise((resolve, reject) => {
+                    const timeout = setTimeout(() => {
+                      videoEl.removeEventListener('seeked', seekedHandler);
+                      videoEl.removeEventListener('error', errorHandler);
+                      reject(new Error('Seek timeout'));
+                    }, 3000);
+                    
+                    const seekedHandler = () => {
+                      clearTimeout(timeout);
+                      videoEl.removeEventListener('error', errorHandler);
+                      resolve();
+                    };
+                    
+                    const errorHandler = () => {
+                      clearTimeout(timeout);
+                      videoEl.removeEventListener('seeked', seekedHandler);
+                      reject(new Error('Seek failed'));
+                    };
+                    
+                    videoEl.addEventListener('seeked', seekedHandler, {once: true});
+                    videoEl.addEventListener('error', errorHandler, {once: true});
+                    videoEl.currentTime = seekTime;
+                  });
+
+                  // Wait a bit for the frame to be ready
+                  await new Promise(resolve => setTimeout(resolve, 100));
+
+                  try {
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+
+                    let tw = width;
+                    let th = height;
+                    const maxSize = adaptiveLimits.thumbnailSize || 200;
+                    
+                    if (tw > th) {
+                      if (tw > maxSize) {th = (th * maxSize) / tw; tw = maxSize;}
+                    } else {
+                      if (th > maxSize) {tw = (tw * maxSize) / th; th = maxSize;}
+                    }
+                    
+                    canvas.width = Math.max(1, Math.round(tw));
+                    canvas.height = Math.max(1, Math.round(th));
+
+                    // Ensure video is ready for drawing
+                    if (videoEl.readyState >= 2) { // HAVE_CURRENT_DATA
+                      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+                    } else {
+                      console.warn('Video not ready for thumbnail capture');
+                      cleanupVideo();
+                      continue; 
+                    }
+
+                    const thumbnailBlob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.7));
+                    if (thumbnailBlob) {
+                      const thumbArrayBuffer = await thumbnailBlob.arrayBuffer();
+                      thumbnailSalt = randomBytes(16);
+                      thumbnailIv = randomBytes(12);
+                      const thumbnailKey = await deriveKey(password, thumbnailSalt);
+                      encryptedThumbnail = await window.crypto.subtle.encrypt(
+                        {name: "AES-GCM", iv: thumbnailIv},
+                        thumbnailKey,
+                        thumbArrayBuffer
+                      );
+
+                      // Generate medium-quality image for video (progressive loading)
+                      const maxMediumSize = Math.min(window.innerWidth, window.innerHeight) * 0.8;
+                      let mediumWidth = width || maxMediumSize;
+                      let mediumHeight = height || maxMediumSize;
+                      
+                      if (mediumWidth > mediumHeight) {
+                        if (mediumWidth > maxMediumSize) {mediumHeight *= maxMediumSize / mediumWidth; mediumWidth = maxMediumSize;}
+                      } else {
+                        if (mediumHeight > maxMediumSize) {mediumWidth *= maxMediumSize / mediumHeight; mediumHeight = maxMediumSize;}
+                      }
+                      
+                      // Only generate medium if it's meaningfully different from thumbnail
+                      if (mediumWidth > adaptiveLimits.thumbnailSize * 1.5) {
+                        const mediumCanvas = document.createElement('canvas');
+                        const mediumCtx = mediumCanvas.getContext('2d');
+                        mediumCanvas.width = Math.max(1, Math.round(mediumWidth));
+                        mediumCanvas.height = Math.max(1, Math.round(mediumHeight));
+                        mediumCtx.drawImage(videoEl, 0, 0, mediumCanvas.width, mediumCanvas.height);
+                        
+                        const mediumBlob = await new Promise(res => mediumCanvas.toBlob(res, 'image/jpeg', 0.8));
+                        if (mediumBlob) {
+                          const mediumArrayBuffer = await mediumBlob.arrayBuffer();
+                          mediumSalt = randomBytes(16);
+                          mediumIv = randomBytes(12);
+                          const mediumKey = await deriveKey(password, mediumSalt);
+                          encryptedMedium = await window.crypto.subtle.encrypt(
+                            {name: "AES-GCM", iv: mediumIv},
+                            mediumKey,
+                            mediumArrayBuffer
+                          );
+                        }
+                      }
+                    } else {
+                      console.warn("canvas.toBlob returned null for video thumbnail.");
+                    }
+                  } catch (err) {
+                    console.warn("Failed to capture video frame (will skip thumbnail):", err);
+                  }
+                } else {
+                  console.warn("Could not load video metadata; skipping thumbnail.");
+                  setError(`Failed to generate thumbnail for video: ${fileToProcess.name}. Unsupported format or browser limitation.`);
+                }
+              } catch (err) {
+                console.error("Unexpected error while processing video:", err);
+              } finally {
+                cleanupVideo();
+              }
+            }
+
+
+            let partsToEncryptAndUpload = [fileToProcess];
+            if (fileToProcess.size > 10 * 1024 * 1024) {
+              setLoadingMessage(`Splitting large file '${fileToProcess.name}' into chunks...`);
+              partsToEncryptAndUpload = await splitFile(fileToProcess, 10); // Split into 10MB chunks
+            }
+
+            const batchTimestamp = Date.now();
+            const currentOriginalFilename = originalInputFile.name;
+            
+            // Create consistent mediaId for all chunks of the same file
+            const mediaId = new Date(batchTimestamp + i).toISOString().replace(/:/g, '-').replace(/\./g, '-');
+
+            // Will temporarily hold individual chunks metadata for THIS single original file
+            const currentFileIndividualChunksMetadata = []; 
+
+            try { // Inner try-catch for chunk processing
+              for (let j = 0; j < partsToEncryptAndUpload.length; j++) {
+                const filePart = partsToEncryptAndUpload[j];
+                setLoadingMessage(`Encrypting & preparing ${filePart.name} (Original: ${currentOriginalFilename}) (${i + 1}/${files.length}, part ${j + 1}/${partsToEncryptAndUpload.length})...`);
+
+                console.log(`DEBUG[${mediaId}:${j}]: Starting chunk processing.`);
+
+                const arrayBuffer = await filePart.arrayBuffer();
+                console.log(`DEBUG[${mediaId}:${j}]: arrayBuffer obtained. Size: ${arrayBuffer.byteLength}`);
+
+                const salt = randomBytes(16);
+                const iv = randomBytes(12);
+                const key = await deriveKey(password, salt);
+                console.log(`DEBUG[${mediaId}:${j}]: Key derived.`);
+
+                const encrypted = await window.crypto.subtle.encrypt({name: "AES-GCM", iv}, key, arrayBuffer);
+                console.log(`DEBUG[${mediaId}:${j}]: Data encrypted. Encrypted size: ${encrypted.byteLength}`);
+
+                const chunkOrPartTimestamp = new Date(batchTimestamp + i * partsToEncryptAndUpload.length + j).toISOString();
+                
+                // --- CRITICAL SECTION START ---
+                // If any of these lines fail, chunkJsonString might not be defined.
+                const chunkDataObject = {
+                  iv: Array.from(iv), 
+                  salt: Array.from(salt), 
+                  data: Array.from(new Uint8Array(encrypted))
+                };
+                console.log(`DEBUG[${mediaId}:${j}]: chunkDataObject created.`);
+                
+                const chunkFileName = `chunks/${mediaId}/${j}.json`;
+                // This is the line where `chunkJsonString` is declared and assigned.
+                const chunkJsonString = JSON.stringify(chunkDataObject); 
+                console.log(`DEBUG[${mediaId}:${j}]: chunkJsonString defined. Length: ${chunkJsonString.length}`);
+                // --- CRITICAL SECTION END ---
+
+                const lightweightMetadataObject = {
+                  id: mediaId, 
+                  filename: filePart.name,
+                  originalFilename: currentOriginalFilename,
+                  type: filePart.type,
+                  createdAt: chunkOrPartTimestamp,
+                  description: "", 
+                  lastOpened: chunkOrPartTimestamp,
+                  chunkIndex: j, 
+                  totalChunks: partsToEncryptAndUpload.length, 
+                  gitHubRepo: currentActiveRepoName, 
+                  chunkFilePath: chunkFileName, 
+                  width: width, height: height, duration: duration, 
+                  folder: currentFolder || "others",
+                  previews: {} 
+                };
+
+                if (j === 0) {
+                  if (encryptedThumbnail) {
+                    lightweightMetadataObject.previews.thumbnail = {
+                      filePath: `previews/${mediaId}/thumbnail.json`,
+                      iv: Array.from(thumbnailIv),
+                      salt: Array.from(thumbnailSalt)
+                    };
+                  }
+                  
+                  if (encryptedMedium) {
+                    lightweightMetadataObject.previews.medium = {
+                      filePath: `previews/${mediaId}/medium.json`, 
+                      iv: Array.from(mediumIv),
+                      salt: Array.from(mediumSalt)
+                    };
+                  }
+                }
+                
+                const lightweightJsonString = JSON.stringify(lightweightMetadataObject);
+                const fileByteLength = new TextEncoder().encode(lightweightJsonString).length; 
+                
+                console.log(`DEBUG[${mediaId}:${j}]: Before chunkFileByteLength calculation, chunkJsonString is type: ${typeof chunkJsonString}, length: ${chunkJsonString.length}`);
+                // This is the first place `chunkJsonString` is used *after* its declaration.
+                const chunkFileByteLength = new TextEncoder().encode(chunkJsonString).length; 
+                console.log(`DEBUG[${mediaId}:${j}]: chunkFileByteLength calculated.`);
+
+                // Check if repository can handle chunk file + metadata
+                if (currentRepoSize + chunkFileByteLength + fileByteLength > REPO_SIZE_LIMIT_BYTES) {
+                  setLoadingMessage(`GitHub repository '${currentActiveRepoName}' full. Creating a new one...`);
+                  const match = currentActiveRepoName.match(/(.+?)_(\d+)$/);
+                  let baseRepoName, newRepoIndex;
+                  if (match) {baseRepoName = match[1]; newRepoIndex = parseInt(match[2], 10) + 1;}
+                  else {baseRepoName = userCopy.username.replace(/[^a-zA-Z0-9_-]/g, '') + "_data"; newRepoIndex = 0;}
+                  const newRepoName = `${baseRepoName}_${newRepoIndex}`;
+                  userCopy.dataRepos.push(newRepoName); userCopy.activeDataRepo = newRepoName;
+                  mainManifestNeedsUpdate = true;
+                  await ensureGitHubRepoAndManifest(ghUser, newRepoName, ghToken);
+                  currentActiveRepoName = newRepoName;
+                  currentRepoSize = await githubGetRepoSizeBytes(ghUser, currentActiveRepoName, ghToken);
+                  
+                  // Update repo references in the current lightweightMetadataObject after switching
+                  lightweightMetadataObject.gitHubRepo = currentActiveRepoName;
+                  lightweightMetadataObject.chunkFilePath = `chunks/${mediaId}/${j}.json`;
+                  if (lightweightMetadataObject.previews.thumbnail) lightweightMetadataObject.previews.thumbnail.filePath = `previews/${mediaId}/thumbnail.json`;
+                  if (lightweightMetadataObject.previews.medium) lightweightMetadataObject.previews.medium.filePath = `previews/${mediaId}/medium.json`;
+                }
+
+
+                setLoadingMessage(`Uploading chunk ${j + 1}/${partsToEncryptAndUpload.length} of ${currentOriginalFilename} to ${currentActiveRepoName}...`);
+                const maxRetries = 3;
+                
+                for (let attempt = 0; attempt < maxRetries; attempt++) {
+                  try {
+                    console.log(`DEBUG[${mediaId}:${j}]: Attempting githubPutFile (chunk data), attempt ${attempt + 1}.`);
+                    // This is the second place `chunkJsonString` is used.
+                    await githubPutFile(ghUser, currentActiveRepoName, chunkFileName, chunkJsonString, `Add chunk ${j} for ${currentOriginalFilename} (mediaId: ${mediaId})`, ghToken);
+                    console.log(`DEBUG[${mediaId}:${j}]: Successfully uploaded chunk data.`);
+                    currentRepoSize += chunkFileByteLength;
+
+                    // Incrementally update files-index.json after each chunk upload
+                    try {
+                      const filesIndexContent = await getGitHubFileContent(ghUser, currentActiveRepoName, 'files-index.json', ghToken);
+                      let filesIndex = JSON.parse(filesIndexContent);
+                      filesIndex.files = filesIndex.files || [];
+                      filesIndex.files.push(lightweightMetadataObject);
+                      const updatedIndexContent = JSON.stringify(filesIndex, null, 2);
+                      await githubPutFile(ghUser, currentActiveRepoName, 'files-index.json', updatedIndexContent, `Update files-index with chunk ${j} for ${currentOriginalFilename}`, ghToken);
+                      console.log(`DEBUG[${mediaId}:${j}]: Incrementally updated files-index.json for ${currentActiveRepoName}.`);
+                    } catch (indexUpdateError) {
+                      console.error(`ERROR[${mediaId}:${j}]: Failed to incrementally update files-index.json for ${currentActiveRepoName}:`, indexUpdateError);
+                      setError(`Failed to update index for ${currentOriginalFilename}. Some chunks might be orphaned.`);
+                    }
+
+                    break;
+                  } catch (err) {
+                    console.error(`ERROR[${mediaId}:${j}]: githubPutFile (chunk data) failed on attempt ${attempt + 1}:`, err);
+                    if (attempt < maxRetries - 1) {
+                      const delay = Math.pow(2, attempt) * 1000;
+                      setLoadingMessage(`Chunk ${j + 1}/${partsToEncryptAndUpload.length} upload failed for ${currentOriginalFilename}. Retrying in ${delay / 1000}s... (Attempt ${attempt + 2}/${maxRetries})`);
+                      await new Promise(res => setTimeout(res, delay));
+                    } else throw err; 
+                  }
+                }
+                
+                // Upload preview files only for the first chunk to avoid duplication
+                if (j === 0) {
+                  if (encryptedThumbnail) {
+                    const thumbnailDataObject = {
+                      iv: Array.from(thumbnailIv),
+                      salt: Array.from(thumbnailSalt), 
+                      data: Array.from(new Uint8Array(encryptedThumbnail))
+                    };
+                    const thumbnailJsonString = JSON.stringify(thumbnailDataObject);
+                    const thumbnailFilePath = `previews/${mediaId}/thumbnail.json`;
+                    
+                    for (let attempt = 0; attempt < maxRetries; attempt++) {
+                      try {
+                        await githubPutFile(ghUser, currentActiveRepoName, thumbnailFilePath, thumbnailJsonString, `Add thumbnail for ${currentOriginalFilename} (mediaId: ${mediaId})`, ghToken);
+                        currentRepoSize += new TextEncoder().encode(thumbnailJsonString).length;
+                        break;
+                      } catch (err) {
+                        if (attempt < maxRetries - 1) {
+                          const delay = Math.pow(2, attempt) * 1000;
+                          await new Promise(res => setTimeout(res, delay));
+                        } else {
+                          console.warn(`Failed to upload thumbnail for ${currentOriginalFilename}:`, err);
+                          if (lightweightMetadataObject.previews.thumbnail) lightweightMetadataObject.previews.thumbnail = null; 
+                        }
+                      }
+                    }
+                  }
+                  
+                  if (encryptedMedium) {
+                    const mediumDataObject = {
+                      iv: Array.from(mediumIv),
+                      salt: Array.from(mediumSalt),
+                      data: Array.from(new Uint8Array(encryptedMedium))
+                    };
+                    const mediumJsonString = JSON.stringify(mediumDataObject);
+                    const mediumFilePath = `previews/${mediaId}/medium.json`;
+                    
+                    for (let attempt = 0; attempt < maxRetries; attempt++) {
+                      try {
+                        await githubPutFile(ghUser, currentActiveRepoName, mediumFilePath, mediumJsonString, `Add medium preview for ${currentOriginalFilename} (mediaId: ${mediaId})`, ghToken);
+                        currentRepoSize += new TextEncoder().encode(mediumJsonString).length;
+                        break;
+                      } catch (err) {
+                        if (attempt < maxRetries - 1) {
+                          const delay = Math.pow(2, attempt) * 1000;
+                          await new Promise(res => setTimeout(res, delay));
+                        } else {
+                          console.warn(`Failed to upload medium preview for ${currentOriginalFilename}:`, err);
+                          if (lightweightMetadataObject.previews.medium) lightweightMetadataObject.previews.medium = null; 
+                        }
+                      }
+                    }
+                  }
+                }
+                
+                currentRepoSize += fileByteLength; 
+                filesProcessedInBatch = true; 
+
+                allIndividualChunkMetadataToUpdateIndex.push(lightweightMetadataObject);
+                currentFileIndividualChunksMetadata.push(lightweightMetadataObject);
+                console.log(`DEBUG[${mediaId}:${j}]: Chunk processing complete.`);
+              } // end of for j loop (chunks of one original file)
+            } catch (chunkUploadError) { // Catch for inner chunk processing loop
+              console.error(`ERROR[${mediaId}]: Chunk upload failed for ${currentOriginalFilename}. Performing rollback. Error:`, chunkUploadError);
+              setLoadingMessage(`Upload failed for ${currentOriginalFilename}. Cleaning up partial uploads...`);
+              
+              const rollbackFiles = [];
+              currentFileIndividualChunksMetadata.forEach(meta => { 
+                  if (meta.chunkFilePath) rollbackFiles.push({ repo: meta.gitHubRepo, path: meta.chunkFilePath, description: `chunk ${meta.chunkIndex}` });
+                  if (meta.chunkIndex === 0) { 
+                      if (meta.previews && meta.previews.thumbnail && meta.previews.thumbnail.filePath) rollbackFiles.push({ repo: meta.gitHubRepo, path: meta.previews.thumbnail.filePath, description: `thumbnail` });
+                      if (meta.previews && meta.previews.medium && meta.previews.medium.filePath) rollbackFiles.push({ repo: meta.gitHubRepo, path: meta.previews.medium.filePath, description: `medium preview` });
+                  }
+              });
+
+              for (const fileToDelete of rollbackFiles) {
+                try {
+                  const fileSha = await githubGetFileSha(ghUser, fileToDelete.repo, fileToDelete.path, ghToken);
+                  if (fileSha) {
+                    await githubDeleteFile(ghUser, fileToDelete.repo, fileToDelete.path, fileSha, `Rollback: Delete ${currentOriginalFilename} ${fileToDelete.description}`, ghToken);
+                    console.log(`DEBUG[${mediaId}]: Rolled back file: ${fileToDelete.path}`);
+                  }
+                } catch (rollbackError) {
+                  console.error(`ERROR[${mediaId}]: Failed to rollback file ${fileToDelete.path}:`, rollbackError);
+                }
+              }
+              
+              throw chunkUploadError; 
+            }
+
+            // AFTER processing all chunks of ONE file (i), construct the *grouped* item for local gallery display
+            if (currentFileIndividualChunksMetadata.length > 0) {
+              console.log(`DEBUG[${mediaId}]: Constructing grouped item for gallery.`);
+              if (currentFileIndividualChunksMetadata.length > 1) {
+                currentFileIndividualChunksMetadata.sort((a, b) => a.chunkIndex - b.chunkIndex);
+                const firstChunkMetadata = currentFileIndividualChunksMetadata[0];
+                
+                const chunkReferences = currentFileIndividualChunksMetadata.map(chunk => ({
+                  chunkIndex: chunk.chunkIndex,
+                  gitHubRepo: chunk.gitHubRepo,
+                  chunkFilePath: chunk.chunkFilePath, 
+                  filename: chunk.filename,
+                  type: chunk.type,
+                }));
+                
+                uploadedMediaMetadataForGallery.push({ 
+                  ...firstChunkMetadata, 
+                  filename: currentOriginalFilename, 
+                  id: firstChunkMetadata.id, 
+                  isChunked: true,
+                  chunks: chunkReferences, 
+                  uniqueId: firstChunkMetadata.id, 
+                  previews: firstChunkMetadata.previews 
+                });
+              } else { // Single file case (not chunked)
+                uploadedMediaMetadataForGallery.push({
+                  ...currentFileIndividualChunksMetadata[0],
+                  filename: currentOriginalFilename,
+                  isChunked: false,
+                  uniqueId: currentFileIndividualChunksMetadata[0].id, 
+                });
+              }
+              console.log(`DEBUG[${mediaId}]: Grouped item added to gallery list.`);
+            }
+          } // end of for i loop (all original input files in the batch)
+
+          // After ALL original files are processed: Update `files-index.json` using the FLAT list of individual chunk metadata
+          if (filesProcessedInBatch) {
+            setLoadingMessage("Updating repository indexes with new files...");
+            console.log(`DEBUG: Updating files-index.json for ${allIndividualChunkMetadataToUpdateIndex.length} individual items.`);
+            
+            const repoToIndividualMetadata = new Map(); 
+            allIndividualChunkMetadataToUpdateIndex.forEach(metadata => {
+              const repo = metadata.gitHubRepo;
+              if (!repoToIndividualMetadata.has(repo)) {
+                repoToIndividualMetadata.set(repo, []);
+              }
+              repoToIndividualMetadata.get(repo).push(metadata); 
+            });
+            
+            for (const [repoName, newIndividualMetadataList] of repoToIndividualMetadata) {
+              try {
+                let filesIndex = { files: [] };
+                
+                try {
+                  const existingIndexContent = await getGitHubFileContent(ghUser, repoName, 'files-index.json', ghToken);
+                  filesIndex = JSON.parse(existingIndexContent);
+                  if (!filesIndex.files) filesIndex.files = [];
+                } catch (indexError) {
+                  console.log(`DEBUG: Creating new files-index.json for ${repoName} as it was not found.`);
+                  filesIndex = { files: [] };
+                }
+                
+                const mediaIdsInThisBatch = new Set(newIndividualMetadataList.map(m => m.id));
+                filesIndex.files = filesIndex.files.filter(existingItem => !mediaIdsInThisBatch.has(existingItem.id));
+
+                filesIndex.files.push(...newIndividualMetadataList); 
+                
+                const indexContent = JSON.stringify(filesIndex, null, 2);
+                await githubPutFile(ghUser, repoName, 'files-index.json', indexContent, `Update files-index with ${newIndividualMetadataList.length} individual items (mediaId: ${[...mediaIdsInThisBatch].join(', ')})`, ghToken);
+                
+                console.log(`DEBUG: Updated files-index.json for ${repoName} with ${newIndividualMetadataList.length} individual items.`);
+              } catch (indexUpdateError) {
+                console.error(`ERROR: Failed to update files-index.json for ${repoName}:`, indexUpdateError);
+              }
+            }
+            console.log("DEBUG: All repository indexes updated.");
+          }
+
+          if (mainManifestNeedsUpdate) {
+            const finalManifest = {...manifest, users: manifest.users.map((u) => (u.username === username ? userCopy : u)), };
+            await saveMainVaultManifest(ghUser, ghToken, finalManifest);
+            console.log("DEBUG: Main manifest updated.");
+          } 
+          
+          if (uploadedMediaMetadataForGallery.length > 0) {
+            setGallery(prevGallery => {
+              const updatedMediaIds = new Set(uploadedMediaMetadataForGallery.map(item => item.id));
+              const filteredPrevGallery = prevGallery.filter(item => !updatedMediaIds.has(item.id));
+              const updatedGallery = [...filteredPrevGallery, ...uploadedMediaMetadataForGallery];
+
+              const cacheKey = `vaultGallery_${username}_${ghUser}`;
+              idbKeyval.del(cacheKey).catch(err => console.error("Failed to clear cache after add for full reload:", err));
+              
+              const uniqueUserFolders = new Set(userFolders);
+              uploadedMediaMetadataForGallery.forEach(item => {
+                if (item.folder) uniqueUserFolders.add(item.folder);
+              });
+              setUserFolders(Array.from(uniqueUserFolders).sort());
+              console.log("DEBUG: Gallery state and user folders updated.");
+              return updatedGallery;
+            });
+          }
+
+        } catch (err) {
+          console.error("Upload process failed:", err);
+          const { statusCode, errorMessage } = parseGitHubError(err);
+          
+          if (statusCode === 429 || errorMessage.includes('rate limit')) {
+            setError("Upload failed: Rate limited by GitHub. Please wait a few minutes and try again.");
+          } else if (statusCode === 403) {
+            setError("Upload failed: Access forbidden. Check your GitHub token permissions and repository access.");
+          } else if (statusCode === 404) {
+            setError("Upload failed: Repository not found. The repository may have been deleted or you don't have access.");
+          } else if (statusCode === 422) {
+            setError("Upload failed: Invalid request. The file may be too large or contain invalid data.");
+          } else if (statusCode >= 500) {
+            setError("Upload failed: GitHub server error. Please try again later.");
+          } else if (err.message && err.message.includes('Chunk upload failed')) {
+            setError(`${err.message}. All chunk uploads must succeed for the video to be properly uploaded.`);
+          } else {
+            setError(`Upload failed: ${errorMessage}. The entire upload process was stopped to prevent partial uploads.`);
+          }
+        } finally {
+          setIsLoading(false);
+          setLoadingMessage("");
+          console.log("DEBUG: processAndAddFiles finished.");
+        }
+      };
+
+      const handleDownload = async (e, media) => {
+        e.stopPropagation();
+        try {
+          const mediaId = media.uniqueId || media.filename;
+          const progressCallback = (id, progress, stage) => {
+            setLoadingProgress(prev => {
+              const next = new Map(prev);
+              next.set(id, { progress, stage });
+              return next;
+            });
+            if (progress < 100) {
+              setLoadingMessage(`Preparing download: ${stage}`);
+            }
+          };
+          
+          setLoadingMessage(`Preparing ${media.filename} for download...`);
+          const url = await decryptAndCombineMedia(media, progressCallback);
+          if (url && !url.startsWith('error:')) { // Check for error placeholder
+            const link = document.createElement('a'); link.href = url; link.download = media.filename; document.body.appendChild(link); link.click(); document.body.removeChild(link); URL.revokeObjectURL(url);
+          } else setError("Failed to decrypt media for download, or media is corrupted.");
+        } catch (err) {console.error("Download failed:", err); setError("Failed to download media. Check console for details.");}
+        finally {
+          setLoadingMessage("");
+          // Clear progress after short delay to show completion
+          setTimeout(() => {
+            const mediaId = media.uniqueId || media.filename;
+            setLoadingProgress(prev => {
+              const next = new Map(prev);
+              next.delete(mediaId);
+              return next;
+            });
+          }, 1000);
+        }
+      };
+
+      const handleDelete = async (e, media) => {
+        e.stopPropagation();
+        if (!confirm(`Delete \"${media.filename}\" permanently from GitHub?`)) return;
+        setIsLoading(true); setLoadingMessage(`Deleting ${media.filename}...`);
+        try {
+          const filesToDeletePaths = [];
+          const primaryRepo = media.gitHubRepo; // Assume metadata, previews, and chunks are mostly in one repo for simplicity
+
+          // Add preview files to delete
+          if (media.previews && media.previews.thumbnail && media.previews.thumbnail.filePath) {
+            filesToDeletePaths.push({ repo: primaryRepo, path: media.previews.thumbnail.filePath });
+          }
+          if (media.previews && media.previews.medium && media.previews.medium.filePath) {
+            filesToDeletePaths.push({ repo: primaryRepo, path: media.previews.medium.filePath });
+          }
+
+          // Add data files to delete (chunks or single file data)
+          if (media.isChunked && media.chunks) {
+            media.chunks.forEach(chunk => {
+              if (chunk.chunkFilePath) {
+                filesToDeletePaths.push({ repo: chunk.gitHubRepo, path: chunk.chunkFilePath });
+              }
+            });
+          } else if (media.chunkFilePath) { // Single file using the new chunk structure (e.g., in `chunks/` folder)
+            filesToDeletePaths.push({ repo: primaryRepo, path: media.chunkFilePath });
+          } else if (media.gitHubPath && media.gitHubPath.endsWith('.json') && !media.gitHubPath.startsWith('chunks/')) {
+            // This is for legacy individual metadata files that contained inline data
+            filesToDeletePaths.push({ repo: primaryRepo, path: media.gitHubPath });
+          }
+          
+          console.log('DEBUG: Files to delete from GitHub:', filesToDeletePaths);
+
+          // Perform deletion of physical files from GitHub
+          for (const fileToDelete of filesToDeletePaths) {
+            try {
+              const fileSha = await githubGetFileSha(ghUser, fileToDelete.repo, fileToDelete.path, ghToken);
+              if (fileSha) {
+                await githubDeleteFile(ghUser, fileToDelete.repo, fileToDelete.path, fileSha, `Delete ${media.filename} part: ${fileToDelete.path}`, ghToken);
+                console.log(`Successfully deleted physical file: ${fileToDelete.path}`);
+              } else {
+                console.warn(`Physical file not found for deletion (SHA missing, might already be gone): ${fileToDelete.path}`);
+              }
+            } catch (fileDeleteError) {
+              console.error(`Error deleting physical file ${fileToDelete.path}:`, fileDeleteError);
+              setError(`Failed to delete some physical parts of ${media.filename}. Check console for details.`);
+              // Do not re-throw, attempt to delete other files.
+            }
+          }
+
+          // Update files-index.json for the primary repository
+          setLoadingMessage(`Updating repository index for ${media.filename}...`);
+          try {
+            const filesIndexContent = await getGitHubFileContent(ghUser, primaryRepo, 'files-index.json', ghToken);
+            let filesIndex = JSON.parse(filesIndexContent);
+            // Filter out all entries (chunks and main metadata) belonging to this grouped media item by its 'id'
+            filesIndex.files = (filesIndex.files || []).filter(item => item.id !== media.id);
+            await githubPutFile(ghUser, primaryRepo, 'files-index.json', JSON.stringify(filesIndex, null, 2), `Remove ${media.filename} (id: ${media.id}) from files-index`, ghToken);
+            
+            console.log(`Successfully updated files-index.json for ${primaryRepo}`);
+          } catch (indexUpdateError) {
+            console.error(`Failed to update files-index.json for ${primaryRepo}:`, indexUpdateError);
+            setError(`Failed to update main index for ${media.filename}. Data might be partially deleted.`);
+          }
+
+          // Update files-index.json for all repositories associated with the media's chunks
+          const reposToUpdate = new Set(filesToDeletePaths.map(file => file.repo));
+          for (const repo of reposToUpdate) {
+            try {
+              const filesIndexContent = await getGitHubFileContent(ghUser, repo, 'files-index.json', ghToken);
+              let filesIndex = JSON.parse(filesIndexContent);
+              filesIndex.files = (filesIndex.files || []).filter(item => item.id !== media.id);
+              await githubPutFile(ghUser, repo, 'files-index.json', JSON.stringify(filesIndex, null, 2), `Remove ${media.filename} (id: ${media.id}) from files-index`, ghToken);
+              console.log(`Successfully updated files-index.json for ${repo}`);
+            } catch (indexUpdateError) {
+              console.error(`Failed to update files-index.json for ${repo}:`, indexUpdateError);
+              setError(`Failed to update index for ${media.filename} in repository ${repo}. Data might be partially deleted.`);
+            }
+          }
+
+          // Clear local loaded URLs for the deleted media
+          const keyToDelete = media.uniqueId;
+          setLoadedUrls(prevUrls => {
+            const newUrls = new Map(prevUrls);
+            const url = newUrls.get(keyToDelete);
+            if (url && !url.startsWith('error:')) URL.revokeObjectURL(url);
+            newUrls.delete(keyToDelete);
+            return newUrls;
+          });
+          setLoadedThumbnailUrls(prevUrls => {
+            const newUrls = new Map(prevUrls);
+            const url = newUrls.get(keyToDelete);
+            if (url && !url.startsWith('error:')) URL.revokeObjectURL(url);
+            newUrls.delete(keyToDelete);
+            return newUrls;
+          });
+          setLoadedMediumUrls(prevUrls => {
+            const newUrls = new Map(prevUrls);
+            const url = newUrls.get(keyToDelete);
+            if (url && !url.startsWith('error:')) URL.revokeObjectURL(url);
+            newUrls.delete(keyToDelete);
+            return newUrls;
+          });
+
+          // Update gallery state and cache
+          setGallery(prevGallery => {
+            const updatedGallery = prevGallery.filter(g => g.uniqueId !== media.uniqueId);
+            const cacheKey = `vaultGallery_${username}_${ghUser}`;
+            idbKeyval.set(cacheKey, updatedGallery).catch(err => console.error("Failed to update cache after delete:", err));
+
+            // Update user folders
+            const uniqueUserFolders = new Set(filesToDeletePaths.map(file => file.repo));
+            updatedGallery.forEach(item => {
+              if (item.folder) uniqueUserFolders.add(item.folder);
+            });
+            setUserFolders(Array.from(uniqueUserFolders).sort());
+            return updatedGallery;
+          });
+          setError("");
+        } catch (err) {
+          console.error("Delete operation failed:", err);
+          setError("Delete failed. Check console for details and ensure GitHub token has 'delete_repo' scope if deleting entire repos, or 'contents' scope for files.");
+        } finally {
+          setIsLoading(false);
+          setLoadingMessage("");
+        }
+      };
+
+
+      const handleSaveMetadata = async (media, newDescription, newFolder) => { // UPDATED to accept newFolder
+        setError("");
+        setIsLoading(true); setLoadingMessage(`Saving metadata for ${media.filename}...`);
+        try {
+          const primaryRepo = media.gitHubRepo; // The repo where files-index.json lives for this media item
+
+          // Fetch the current files-index.json
+          const filesIndexContent = await getGitHubFileContent(ghUser, primaryRepo, 'files-index.json', ghToken);
+          let filesIndex = JSON.parse(filesIndexContent);
+
+          let updatedMetadataCount = 0;
+          filesIndex.files = (filesIndex.files || []).map(item => {
+            // Check if this item (which could be a chunk's metadata or a single file's metadata)
+            // belongs to the media item being edited (by its `id`)
+            if (item.id === media.id) {
+              updatedMetadataCount++;
+              return {...item, description: newDescription, folder: newFolder, lastOpened: new Date().toISOString()};
+            }
+            return item;
+          });
+
+          if (updatedMetadataCount === 0) {
+            console.warn(`No metadata entries found in files-index.json for media ID: ${media.id}`);
+            throw new Error("Could not find media metadata to update in files-index.json.");
+          }
+
+          // Upload the updated files-index.json
+          await githubPutFile(ghUser, primaryRepo, 'files-index.json', JSON.stringify(filesIndex, null, 2), `Update metadata for ${media.filename} (id: ${media.id})`, ghToken);
+
+          // Update local gallery state
+          setGallery(prevGallery => {
+            const updatedGallery = prevGallery.map(g => {
+              if (g.uniqueId === media.uniqueId) {
+                return {
+                  ...g,
+                  description: newDescription,
+                  folder: newFolder,
+                  lastOpened: new Date().toISOString(),
+                  // If it's chunked, update the folder/description in its child chunk metadata objects too
+                  chunks: g.isChunked ? g.chunks.map(chunk => ({
+                    ...chunk,
+                    description: newDescription,
+                    folder: newFolder,
+                  })) : g.chunks // Or keep chunks as is if not chunked or not updating child chunk metadata (less critical)
+                };
+              }
+              return g;
+            });
+            const cacheKey = `vaultGallery_${username}_${ghUser}`;
+            idbKeyval.set(cacheKey, updatedGallery).catch(err => console.error("Failed to update cache after metadata edit:", err));
+
+            // Update userFolders if a new folder was assigned
+            const uniqueUserFolders = new Set(userFolders);
+            if (newFolder && !userFolders.includes(newFolder)) {
+              uniqueUserFolders.add(newFolder);
+            }
+            setUserFolders(Array.from(uniqueUserFolders).sort());
+            return updatedGallery;
+          });
+          setInfoModalMedia(null);
+        } catch (err) {console.error("Failed to save metadata:", err); setError("Failed to save metadata. Check console.");}
+        finally {setIsLoading(false); setLoadingMessage("");}
+      };
+
+
+      const handleDeleteAccount = async () => {
+        if (deleteAccountConfirmation !== `DELETE ${username}`) {
+          setError("Please type the exact confirmation text to delete your account.");
+          return;
+        }
+
+        setIsLoading(true);
+        setLoadingMessage("Deleting account and all data...");
+        setError("");
+
+        try {
+          const userAccount = manifest.users.find(u => u.username === username);
+          if (!userAccount) {
+            throw new Error("User account not found in manifest.");
+          }
+
+          // Delete all data repositories
+          for (const repoName of userAccount.dataRepos) {
+            setLoadingMessage(`Deleting repository: ${repoName}...`);
+            try {
+              // GitHub API for deleting a repo requires owner and repo name directly.
+              await githubApi(`/repos/${ghUser}/${repoName}`, 'DELETE', null, ghToken);
+              console.log(`Deleted repository: ${repoName}`);
+            } catch (repoError) {
+              console.warn(`Failed to delete repository ${repoName}:`, repoError);
+              // Continue with other repositories even if one fails
+            }
+          }
+
+          // Remove user from main vault manifest
+          setLoadingMessage("Updating vault manifest...");
+          const updatedManifest = {
+            ...manifest,
+            users: manifest.users.filter(u => u.username !== username)
+          };
+          await saveMainVaultManifest(ghUser, ghToken, updatedManifest);
+
+          // Clear local data
+          const cacheKey = `vaultGallery_${username}_${ghUser}`;
+          try {
+            await idbKeyval.del(cacheKey);
+          } catch (cacheError) {
+            console.warn("Failed to clear cache:", cacheError);
+          }
+
+          // Cleanup URLs
+          loadedUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+          loadedThumbnailUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+          loadedMediumUrls.forEach(url => { if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); });
+
+          setLoadingMessage("Account deleted successfully. Redirecting to login...");
+          
+          // Reset to login state
+          setTimeout(() => {
+            handleLogout();
+            alert("Your account and all associated data have been permanently deleted from GitHub.");
+          }, 2000);
+
+        } catch (err) {
+          console.error("Account deletion failed:", err);
+          const { statusCode, errorMessage } = parseGitHubError(err);
+          
+          if (statusCode === 403) {
+            setError("Account deletion failed: Insufficient permissions. Make sure your GitHub token has 'delete_repo' scope.");
+          } else if (statusCode === 404) {
+            setError("Account deletion failed: Some repositories not found. They may have been already deleted.");
+          } else {
+            setError(`Account deletion failed: ${errorMessage}. Some data may remain on GitHub.`);
+          }
+        } finally {
+          setIsLoading(false);
+          setLoadingMessage("");
+          setShowDeleteAccountModal(false);
+          setDeleteAccountConfirmation("");
+        }
+      };
+
+      const openInfoModal = (media) => {
+        setEditingDesc(media.description || "");
+        setEditingFolder(media.folder || "others");  // --- UPDATED: default to "others" ---
+        setInfoModalMedia(media);
+      };
+
+      // Memory cleanup when exiting fullscreen
+      const closeFullscreenMedia = useCallback(() => {
+        if (fullscreenMedia) {
+          // Revoke the object URL to free memory immediately
+          if (fullscreenMedia.url && !fullscreenMedia.url.startsWith('error:')) {
+            URL.revokeObjectURL(fullscreenMedia.url);
+          }
+
+          // Remove from all loaded URL maps to free memory
+          const mediaKey = fullscreenMedia.uniqueId;
+          setLoadedUrls(prevUrls => {
+            const newUrls = new Map(prevUrls);
+            const url = newUrls.get(mediaKey);
+            if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url); // Ensure revoke happens for valid URLs
+            newUrls.delete(mediaKey);
+            return newUrls;
+          });
+          setLoadedMediumUrls(prevUrls => {
+            const newUrls = new Map(prevUrls);
+            const url = newUrls.get(mediaKey);
+            if (url && typeof url === 'string' && !url.startsWith('error:')) URL.revokeObjectURL(url);
+            newUrls.delete(mediaKey);
+            return newUrls;
+          });
+
+          console.log(`Memory cleaned up for ${fullscreenMedia.filename} - only thumbnail remains`);
+        }
+        setFullscreenMedia(null);
+      }, [fullscreenMedia]);
+
+      // Keyboard shortcut to close fullscreen with memory cleanup
+      useEffect(() => {
+        const handleKeyDown = (e) => {
+          if (e.key === 'Escape' && fullscreenMedia) {
+            closeFullscreenMedia();
+          }
+        };
+
+        document.addEventListener('keydown', handleKeyDown);
+        return () => document.removeEventListener('keydown', handleKeyDown);
+      }, [fullscreenMedia, closeFullscreenMedia]);
+
+      const sortedAndFilteredGallery = useMemo(() => {
+        let filtered = gallery.filter(g => (g.filename && g.filename.toLowerCase().includes(search.toLowerCase())) || (g.originalFilename && g.originalFilename.toLowerCase().includes(search.toLowerCase()))); // Added check for g.filename to avoid undefined error if filename is missing
+
+        // Filter by currentFolder (now "others" is just another folder)
+        filtered = filtered.filter(g => (g.folder || "others") === currentFolder); // --- UPDATED: use "others" as default ---
+
+        filtered.sort((a, b) => {
+          if (sortOrder === 'date-desc') return new Date(b.createdAt) - new Date(a.createdAt); // Corrected to show newest items first
+          if (sortOrder === 'date-asc') return new Date(a.createdAt) - new Date(b.createdAt); // Corrected to show oldest items first
+          if (sortOrder === 'name-asc') return (a.filename || "").localeCompare(b.filename || "");
+          if (sortOrder === 'name-desc') return (b.filename || "").localeCompare(a.filename || "");
+          return 0; // Default case for unknown sortOrder
+        });
+        return filtered;
+      }, [gallery, search, sortOrder, currentFolder]); // Add currentFolder to dependencies
+
+      // --- NEW ---
+      const galleryByFolder = useMemo(() => {
+        // Grouping logic for the currently sorted and filtered media
+        const grouped = sortedAndFilteredGallery.reduce((acc, item) => {
+          const folder = item.folder || "others"; // --- UPDATED: default to "others" ---
+          if (!acc[folder]) acc[folder] = [];
+          acc[folder].push(item);
+          return acc;
+        }, {});
+
+        // If currentFolder is "others" and no items are explicitly tagged "others",
+        // but there are untagged items (which default to "others"), ensure "others" folder appears.
+        if (currentFolder === "others" && !grouped["others"] && sortedAndFilteredGallery.some(item => !item.folder || item.folder === "others")) {
+          // This case should actually be handled by the filter above, but as a safeguard
+          // it confirms the currentFolder logic is consistent.
+          // Given the filter: `filtered = filtered.filter(g => (g.folder || "others") === currentFolder);`
+          // Only items for `currentFolder` will be in `sortedAndFilteredGallery`.
+          // So `grouped` will only ever contain one key: `currentFolder`.
+          // If `sortedAndFilteredGallery` is empty, then `grouped` will be empty.
+        }
+
+        return grouped;
+      }, [sortedAndFilteredGallery, currentFolder]); // Depend on sortedAndFilteredGallery and currentFolder
+      // --- END NEW ---
+
+      if (isLoading && gallery.length === 0 && stage !== 'login') {
+        return (
+          <div className="min-h-screen flex items-center justify-center p-6">
+            <div className="text-center">
+              <div className="w-8 h-8 border-4 border-slate-300 border-t-slate-700 rounded-full animate-spin mx-auto"></div>
+              <p className="mt-4 text-lg text-slate-700">{loadingMessage || "Working..."}</p>
+            </div>
+          </div>
+        );
+      }
+
+      if (stage === 'login') {
+        return (
+          <div className="min-h-screen flex items-center justify-center p-6 bg-slate-50">
+            <div className="w-full max-w-lg">
+              <div className="bg-white p-6 rounded-lg shadow-xl">
+                <h1 className="text-2xl font-bold mb-4 text-center">Github Media Vault</h1>
+                <p className="text-sm text-slate-500 text-center mb-4">All data is stored on GitHub. Please provide your credentials.</p>
+
+                <form onSubmit={handleLogin} className="space-y-3">
+                  <div className="p-3 rounded border bg-slate-50">
+                    <p className="text-sm font-semibold mb-2">GitHub Credentials</p>
+                    <input placeholder="GitHub username" value={ghUser} onChange={e => setGhUser(e.target.value)} className="w-full border rounded p-2 mb-2" required />
+                    <input placeholder="GitHub Personal Access Token (public_repo scope)" value={ghToken} onChange={e => setGhToken(e.target.value)} type="password" className="w-full border rounded p-2 mb-2" required />
+                    <label className="text-sm inline-flex items-center gap-2">
+                      <input type="checkbox" checked={ghRemember} onChange={e => setGhRemember(e.target.checked)} /> Remember GitHub creds (in your browser)
+                  </label>
+                    <p className="text-xs text-slate-500 mt-2">Repos created will be <strong>public</strong>. Files are encrypted, but metadata (like filename, creation date, dimensions, duration, and *encrypted thumbnail*) will be visible publicly.</p>
+                  </div>
+                  <div>
+                    <label className="text-sm font-semibold">Vault Username</label>
+                    <input value={username} onChange={e => setUsername(e.target.value)} className="w-full border rounded p-2 mt-1" required />
+                  </div>
+                  <div>
+                    <label className="text-sm font-semibold">Vault Password</label>
+                    <input value={password} onChange={e => setPassword(e.target.value)} type="password" className="w-full border rounded p-2 mt-1" required />
+                  </div>
+
+                  <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded-md">Login / Register & Connect</button>
+                </form>
+
+                {error && <p className="text-red-500 mt-3">{error}</p>}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div className="min-h-screen p-4">
+          {isLoading && (
+            <div className="fixed top-4 right-4 z-50 flex items-center gap-2 bg-white p-2 rounded-lg shadow-md">
+              <div className="w-5 h-5 border-2 border-slate-200 border-t-slate-600 rounded-full animate-spin"></div>
+              <span className="text-sm text-slate-600">{loadingMessage || "Working..."}</span>
+            </div>
+          )}
+          <header className="flex flex-wrap justify-between items-center mb-4">
+            <div>
+              <h2 className="text-2xl font-bold">Welcome, {username} ✨</h2>
+              <p className="text-sm text-slate-500">GitHub: {ghUser}</p>
+            </div>
+            <div className="flex items-center gap-3">
+              <input placeholder="Search filename..." value={search} onChange={e => setSearch(e.target.value)} className="border p-2 rounded" />
+              <input
+                placeholder="Search folders..."
+                value={folderSearch}
+                onChange={e => setFolderSearch(e.target.value)}
+                className="border p-2 rounded"
+              />
+              <select value={sortOrder} onChange={e => setSortOrder(e.target.value)} className="border p-2 rounded">
+                <option value="date-desc">Oldest</option>
+                <option value="date-asc">Newest</option>
+                <option value="name-asc">Name A-Z</option>
+                <option value="name-desc">Name Z-A</option>
+              </select>
+              <button onClick={() => setShowDeleteAccountModal(true)} className="px-3 py-2 bg-red-600 text-white rounded hover:bg-red-700">Delete Account</button>
+              <button onClick={handleLogout} className="px-3 py-2 border rounded">Logout</button>
+            </div>
+          </header>
+
+          {/* --- Folder controls --- */}
+          <div className="flex flex-wrap items-center gap-2 mb-4">
+            <select value={currentFolder} onChange={e => setCurrentFolder(e.target.value)} className="border p-2 rounded">
+              {filteredFolderOptions.map(f => <option key={f} value={f}>{f}</option>)}
+            </select>
+            <input
+              value={newFolderName}
+              onChange={e => setNewFolderName(e.target.value)}
+              placeholder="New folder"
+              className="border p-2 rounded"
+            />
+            <button
+              onClick={() => {
+                const trimmedName = newFolderName.trim();
+                if (trimmedName && !allAvailableFolders.includes(trimmedName)) { // Check against all available folders
+                  setUserFolders(prev => [...prev, trimmedName].sort()); // Add to user-created list
+                  setCurrentFolder(trimmedName);
+                }
+                setNewFolderName("");
+              }}
+              className="px-3 py-2 bg-blue-600 text-white rounded"
+            >
+              Create
+          </button>
+          </div>
+          {/* --- End Folder controls --- */}
+
+          <input multiple ref={fileInputRef} onChange={async (e) => {
+            try {
+              await processAndAddFiles(e.target.files);
+            } catch (err) {
+              console.error("File input handler error:", err);
+              setError(`Upload failed: ${err.message || 'Unknown error occurred during file processing'}`);
+              setIsLoading(false);
+              setLoadingMessage("");
+            } finally {
+              e.target.value = null; // Bug: Clearing the input value here may prevent re-uploading the same file without refreshing the page.
+            }
+          }} type="file" accept="image/*,.heif,.heic,video/*" className="hidden" />
+          <div onDrop={async (e) => {
+            e.preventDefault(); 
+            try {
+              await processAndAddFiles(e.dataTransfer.files);
+            } catch (err) {
+              console.error("Drag and drop handler error:", err);
+              setError(`Upload failed: ${err.message || 'Unknown error occurred during file processing'}`);
+              setIsLoading(false);
+              setLoadingMessage("");
+            }
+          }} onDragOver={(e) => e.preventDefault()} onClick={() => fileInputRef.current.click()}
+            className="border-2 border-dashed border-slate-300 rounded-lg h-40 flex items-center justify-center text-slate-500 mb-6 bg-slate-100 hover:bg-slate-200 hover:border-slate-400 transition-colors cursor-pointer">
+            <p className="font-semibold text-lg text-center">Click or Drag & Drop Images & Videos Here</p>
+          </div>
+          {error && <p className="text-red-500 mb-3">{error}</p>}
+
+          {/* --- Render gallery grouped by folder --- */}
+          {Object.keys(galleryByFolder).length > 0 ? (
+            Object.keys(galleryByFolder).sort().map(folder => (
+              // Now, strictly only display the folder section that matches the currentFolder
+              <div key={folder} className="mb-8" style={{display: folder === currentFolder ? 'block' : 'none'}}>
+                <h3 className="text-xl font-bold mb-4 flex items-center gap-2">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-slate-600">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                  {folder}
+                </h3>
+                <div ref={folder === currentFolder ? galleryContainerRef : null} // Only assign ref to the current folder being viewed for scroll checks
+                  className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                  {galleryByFolder[folder].map(g => {
+                    const thumbnailUrl = loadedThumbnailUrls.get(g.uniqueId); // Only thumbnails load automatically
+                    const isVideo = g.type && g.type.startsWith('video/');
+                    const displayDuration = g.duration > 0 ? g.duration : 0; // Use pre-computed duration
+
+                    return (
+                      <div key={g.uniqueId} // Use uniqueId for the key
+                        data-key={g.uniqueId} // Use uniqueId for data-key
+                        className="media-placeholder bg-white border rounded overflow-hidden shadow group"
+                        onClick={async () => {
+                          // Load full resolution on-demand when clicked
+                          if (!thumbnailUrl || thumbnailUrl.startsWith('error:')) return;
+                          
+                          const mediaId = g.uniqueId || g.filename;
+                          const progressCallback = (id, progress, stage) => {
+                            setLoadingProgress(prev => {
+                              const next = new Map(prev);
+                              next.set(id, { progress, stage });
+                              return next;
+                            });
+                            if (progress < 100) {
+                              setLoadingMessage(`Loading ${g.filename}: ${stage}`);
+                            }
+                          };
+                          
+                          setLoadingMessage(`Loading ${g.filename}...`);
+                          try {
+                            const fullUrl = await decryptAndCombineMedia(g, progressCallback);
+                            if (fullUrl && !fullUrl.startsWith('error:')) {
+                              setFullscreenMedia({...g, url: fullUrl});
+                            } else {
+                              setError(`Failed to load ${g.filename}`);
+                            }
+                          } catch (err) {
+                            setError(`Error loading ${g.filename}: ${err.message}`);
+                          } finally {
+                            setLoadingMessage("");
+                            // Clear progress after short delay to show completion
+                            setTimeout(() => {
+                              setLoadingProgress(prev => {
+                                const next = new Map(prev);
+                                next.delete(mediaId);
+                                return next;
+                              });
+                            }, 1000);
+                          }
+                        }}>
+                        <div className="relative cursor-pointer">
+                          {thumbnailUrl ? (
+                            thumbnailUrl.startsWith('error:') ? ( // Check for error placeholder
+                              <div className="w-full h-40 bg-red-100 flex flex-col items-center justify-center text-red-700 text-center text-xs p-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="mb-1">
+                                  <circle cx="12" cy="12" r="10"></circle>
+                                  <line x1="12" y1="8" x2="12" y2="12"></line>
+                                  <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                                </svg>
+                                <p>Thumbnail Error</p>
+                                <p className="text-xs opacity-75">{thumbnailUrl.replace('error:', '')}</p>
+                              </div>
+                            ) : (
+                                <img src={thumbnailUrl} alt={g.filename} 
+                                     className="w-full h-40 object-cover" />
+                              )
+                          ) : (
+                              <div className="w-full h-40 bg-slate-200 animate-pulse flex items-center justify-center">
+                                <svg className="animate-spin h-8 w-8 text-slate-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                              </div>
+                            )}
+
+                          {/* Progress bar overlay for loading videos */}
+                          {(() => {
+                            const progress = loadingProgress.get(g.uniqueId || g.filename);
+                            return progress && progress.progress < 100 && (
+                              <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-white p-3">
+                                <div className="text-sm font-medium mb-2">{progress.stage}</div>
+                                <div className="w-full bg-gray-600 rounded-full h-2 mb-2">
+                                  <div 
+                                    className="bg-white h-2 rounded-full transition-all duration-300 ease-out" 
+                                    style={{width: `${progress.progress}%`}}
+                                  />
+                                </div>
+                                <div className="text-xs opacity-75">{progress.progress}%</div>
+                              </div>
+                            );
+                          })()}
+
+                          {isVideo && displayDuration > 0 && (
+                            <div className="absolute bottom-1 right-1 text-white text-xs px-1.5 py-0.5 rounded-sm font-mono drop-shadow-[0_1.2px_1.2px_rgba(0,0,0,0.8)]">
+                              {formatDuration(displayDuration)}
+                            </div>
+                          )}
+
+                          <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-4">
+                            <button onClick={(e) => {e.stopPropagation(); handleDownload(e, g);}} className="p-2 rounded-full hover:bg-black/40" title="Download">
+                              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                                <polyline points="7 10 12 15 17 10"></polyline>
+                                <line x1="12" y1="15" x2="12" y2="3"></line>
+                              </svg>
+                            </button>
+                            <button onClick={(e) => {e.stopPropagation(); handleDelete(e, g);}} className="p-2 rounded-full hover:bg-black/40" title="Delete">
+                              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="3 6 5 6 21 6"></polyline>
+                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                                <line x1="10" y1="11" x2="10" y2="17"></line>
+                                <line x1="14" y1="11" x2="14" y2="17"></line>
+                              </svg>
+                            </button>
+                            <button onClick={(e) => {e.stopPropagation(); openInfoModal(g);}} className="p-2 rounded-full hover:bg-black/40" title="View Info">
+                              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <circle cx="12" cy="12" r="10"></circle>
+                                <line x1="12" y1="16" x2="12" y2="12"></line>
+                                <line x1="12" y1="8" x2="12.01" y2="8"></line>
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
+          ) : (
+              <div className="text-center text-slate-500 py-20">Your vault is empty or no media matches your current filter/folder. Upload media to get started.</div>
+            )}
+          {/* --- End Render gallery grouped by folder --- */}
+
+          {fullscreenMedia && (
+            <div onClick={closeFullscreenMedia}
+              className="modal-backdrop fixed inset-0 bg-black/80 flex items-center justify-center z-50 cursor-pointer p-4">
+              { fullscreenMedia.type && fullscreenMedia.type.startsWith('video/') ? (
+                <video src={fullscreenMedia.url} controls autoPlay className="max-w-[95vw] max-h-[95vh] object-contain shadow-2xl" onClick={(e) => e.stopPropagation()} />
+              ) : (
+                  <img src={fullscreenMedia.url} alt="Fullscreen view" className="max-w-[95vw] max-h-[95vh] object-contain shadow-2xl" />
+                )}
+            </div>
+          )}
+
+          {infoModalMedia && (
+            <div onClick={() => setInfoModalMedia(null)}
+              className="modal-backdrop fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+              <div onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-lg shadow-2xl max-w-lg w-full p-6 animate-fade-in">
+                <h2 className="text-2xl font-bold text-slate-800 mb-4">Media Info</h2>
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-sm font-semibold text-slate-600">Filename</label>
+                    <p className="text-slate-800 break-words">{infoModalMedia.filename}</p>
+                  </div>
+                  <div>
+                    <label className="text-sm font-semibold text-slate-600">Uploaded On</label>
+                    <p className="text-slate-800">{new Date(infoModalMedia.createdAt).toLocaleString()}</p>
+                  </div>
+                  {infoModalMedia.width > 0 && infoModalMedia.height > 0 && (
+                    <div>
+                      <label className="text-sm font-semibold text-slate-600">Dimensions</label>
+                      <p className="text-slate-800">{infoModalMedia.width}x{infoModalMedia.height}</p>
+                    </div>
+                  )}
+                  {infoModalMedia.duration > 0 && (
+                    <div>
+                      <label className="text-sm font-semibold text-slate-600">Duration</label>
+                      <p className="text-slate-800">{formatDuration(infoModalMedia.duration)}</p>
+                    </div>
+                  )}
+                  {/* --- Folder dropdown in Info Modal --- */}
+                  <div>
+                    <label className="text-sm font-semibold text-slate-600 block mb-1">Folder</label>
+                    <select
+                      value={editingFolder}
+                      onChange={(e) => setEditingFolder(e.target.value)}
+                      className="w-full border border-slate-300 rounded-md p-2 shadow-sm"
+                    >
+                      {allAvailableFolders.map(f => <option key={f} value={f}>{f}</option>)}
+                    </select>
+                  </div>
+                  {/* --- End Folder dropdown in Info Modal --- */}
+                  <div>
+                    <label className="text-sm font-semibold text-slate-600 block mb-1">Description</label>
+                    <textarea
+                      value={editingDesc}
+                      onChange={(e) => setEditingDesc(e.target.value)}
+                      className="w-full border border-slate-300 rounded-md p-2 shadow-sm h-24"
+                      placeholder="Add a description..."
+                    ></textarea>
+                  </div>
+                </div>
+                <div className="flex justify-end gap-4 mt-6">
+                  <button onClick={() => setInfoModalMedia(null)} className="px-4 py-2 border rounded-md font-semibold hover:bg-slate-100 transition-colors">
+                    Cancel
+                </button>
+                  <button onClick={() => handleSaveMetadata(infoModalMedia, editingDesc, editingFolder)} className="px-4 py-2 bg-blue-600 text-white rounded-md font-semibold hover:bg-blue-500 transition-colors">
+                    Save
+                </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showDeleteAccountModal && (
+            <div onClick={() => setShowDeleteAccountModal(false)}
+              className="modal-backdrop fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+              <div onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-lg shadow-2xl max-w-md w-full p-6 animate-fade-in">
+                <div className="flex items-center gap-3 mb-4">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-red-600">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <line x1="15" y1="9" x2="9" y2="15"></line>
+                    <line x1="9" y1="9" x2="15" y2="15"></line>
+                  </svg>
+                  <h2 className="text-2xl font-bold text-red-800">Delete Account</h2>
+                </div>
+                
+                <div className="mb-6">
+                  <p className="text-slate-800 mb-4">
+                    <strong>WARNING:</strong> This action will permanently delete your account and all associated data from GitHub. This includes:
+                  </p>
+                  <ul className="list-disc list-inside text-slate-700 space-y-1 mb-4">
+                    <li>All uploaded media files</li>
+                    <li>All data repositories</li>
+                    <li>Your vault manifest entry</li>
+                    <li>Local cached data</li>
+                  </ul>
+                  <p className="text-red-600 font-semibold">This action cannot be undone!</p>
+                </div>
+
+                <div className="mb-6">
+                  <label className="text-sm font-semibold text-slate-600 block mb-2">
+                    Type <span className="font-mono bg-slate-100 px-1 rounded">DELETE {username}</span> to confirm:
+                  </label>
+                  <input
+                    value={deleteAccountConfirmation}
+                    onChange={(e) => setDeleteAccountConfirmation(e.target.value)}
+                    className="w-full border border-slate-300 rounded-md p-2 shadow-sm font-mono"
+                    placeholder={`DELETE ${username}`}
+                  />
+                </div>
+
+                <div className="flex justify-end gap-4">
+                  <button 
+                    onClick={() => {
+                      setShowDeleteAccountModal(false);
+                      setDeleteAccountConfirmation("");
+                    }} 
+                    className="px-4 py-2 border rounded-md font-semibold hover:bg-slate-100 transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button 
+                    onClick={handleDeleteAccount}
+                    disabled={deleteAccountConfirmation !== `DELETE ${username}`}
+                    className="px-4 py-2 bg-red-600 text-white rounded-md font-semibold hover:bg-red-700 disabled:bg-red-300 disabled:cursor-not-allowed transition-colors"
+                  >
+                    Delete Account
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<MediaVault />);
+  </script>
+</body>
+
+</html>
